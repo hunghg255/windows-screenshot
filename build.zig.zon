@@ -1,6 +1,6 @@
 .{
     .name = .screenshot,
-    .version = "0.3.10",
+    .version = "0.4.0",
     .fingerprint = 0x58991e418b8d9f9c,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
