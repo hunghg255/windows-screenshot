@@ -1,6 +1,6 @@
 //! What the app asks of Win32 directly: displays and their pixels, the
 //! cursor, global shortcuts with every key and modifier the settings allow,
-//! display changes, and overlays placed in physical pixels.
+//! display changes, windows of its own and the messages of myzig's.
 const std = @import("std");
 const geometry = @import("geometry.zig");
 const image = @import("image.zig");
@@ -57,10 +57,13 @@ extern "gdi32" fn SelectObject(dc: HANDLE, obj: HANDLE) callconv(.winapi) HANDLE
 extern "gdi32" fn BitBlt(dst: HANDLE, x: i32, y: i32, w: i32, h: i32, src: HANDLE, sx: i32, sy: i32, rop: u32) callconv(.winapi) BOOL;
 extern "gdi32" fn DeleteObject(obj: HANDLE) callconv(.winapi) BOOL;
 extern "gdi32" fn DeleteDC(dc: HANDLE) callconv(.winapi) BOOL;
+extern "user32" fn CallWindowProcW(proc: WNDPROC, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) callconv(.winapi) LRESULT;
+extern "user32" fn SetCursor(c: HANDLE) callconv(.winapi) HANDLE;
+extern "user32" fn LoadCursorW(inst: HANDLE, id: usize) callconv(.winapi) HANDLE;
+extern "user32" fn GetKeyState(vk: i32) callconv(.winapi) i16;
 extern "user32" fn GetCursorPos(p: *POINT) callconv(.winapi) BOOL;
 extern "user32" fn SetProcessDpiAwarenessContext(ctx: isize) callconv(.winapi) BOOL;
 extern "user32" fn MessageBoxW(hwnd: ?HWND, text: [*:0]const u16, caption: [*:0]const u16, kind: u32) callconv(.winapi) i32;
-extern "user32" fn SetWindowPos(hwnd: HWND, after: isize, x: i32, y: i32, w: i32, h: i32, flags: u32) callconv(.winapi) BOOL;
 extern "user32" fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) callconv(.winapi) isize;
 extern "user32" fn GetWindowLongPtrW(hwnd: HWND, index: i32) callconv(.winapi) isize;
 extern "user32" fn ShowWindow(hwnd: HWND, cmd: i32) callconv(.winapi) BOOL;
@@ -122,21 +125,13 @@ pub fn captureDisplay(gpa: std.mem.Allocator, d: geometry.Display) CaptureError!
     if (width <= 0 or height <= 0) return error.DisplayUnavailable;
     const screen = GetDC(null) orelse return error.CaptureUnavailable;
     defer _ = ReleaseDC(null, screen);
-    const memory = CreateCompatibleDC(screen) orelse return error.CaptureUnavailable;
-    defer _ = DeleteDC(memory);
-    // A negative height makes the bitmap top-down.
-    const header: BITMAPINFOHEADER = .{ .biWidth = width, .biHeight = -height };
-    var bits: ?[*]u8 = null;
-    const bitmap = CreateDIBSection(memory, &header, 0, &bits, null, 0) orelse return error.CaptureOutOfMemory;
-    defer _ = DeleteObject(bitmap);
-    const px = bits orelse return error.CaptureOutOfMemory;
-    const old = SelectObject(memory, bitmap);
-    defer _ = SelectObject(memory, old);
+    var memory = try Bitmap.init(width, height);
+    defer memory.deinit();
     const srccopy = 0x00CC0020;
     const captureblt = 0x40000000;
-    if (BitBlt(memory, 0, 0, width, height, screen, m.left, m.top, srccopy | captureblt) == 0) return error.CaptureIncomplete;
+    if (BitBlt(memory.dc, 0, 0, width, height, screen, m.left, m.top, srccopy | captureblt) == 0) return error.CaptureIncomplete;
     var img = image.Image.alloc(gpa, @intCast(width), @intCast(height)) catch return error.CaptureOutOfMemory;
-    @memcpy(img.bgra, px[0..img.bgra.len]);
+    @memcpy(img.bgra, memory.pixels[0..img.bgra.len]);
     var i: usize = 3;
     while (i < img.bgra.len) : (i += 4) img.bgra[i] = 255;
     return img;
@@ -156,26 +151,112 @@ pub fn hwndOf(win: anytype) ?HWND {
     return @ptrCast(h);
 }
 
-/// Makes a window a borderless, topmost popup covering `r`, in pixels.
-/// It moves first and then sizes, so that a change of DPI on the way to
-/// another display doesn't change its size.
-pub fn placeOverlay(hwnd: HWND, r: geometry.Rect) void {
-    const gwl_style = -16;
-    const gwl_exstyle = -20;
-    const ws_popup: isize = @bitCast(@as(usize, 0x80000000));
-    const ws_clipchildren: isize = 0x02000000;
-    const ws_visible: isize = 0x10000000;
-    const style = GetWindowLongPtrW(hwnd, gwl_style);
-    _ = SetWindowLongPtrW(hwnd, gwl_style, ws_popup | ws_clipchildren | (style & ws_visible));
+/// Sees a window's messages before it does; null leaves one to it.
+pub const Hook = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ?LRESULT,
+};
+
+/// The hook of myzig's windows, whose class has one procedure.
+var hooked: ?Hook = null;
+var original: ?WNDPROC = null;
+
+/// Hooks a window's messages. Every window gets the same hook, for good.
+pub fn hook(hwnd: HWND, h: Hook) void {
+    hooked = h;
+    const gwlp_wndproc = -4;
+    const before = SetWindowLongPtrW(hwnd, gwlp_wndproc, @bitCast(@intFromPtr(&hookProc)));
+    if (before != 0 and before != @as(isize, @bitCast(@intFromPtr(&hookProc)))) original = @ptrFromInt(@as(usize, @bitCast(before)));
+}
+
+fn hookProc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) callconv(.winapi) LRESULT {
+    if (hooked) |h| if (h.func(h.ctx, hwnd, msg, wp, lp)) |r| return r;
+    return CallWindowProcW(original.?, hwnd, msg, wp, lp);
+}
+
+/// Shows one of Windows' cursors (IDC_*).
+pub fn setCursor(id: usize) void {
+    _ = SetCursor(LoadCursorW(null, id));
+}
+
+/// The modifiers held now.
+pub fn held() @import("settings_view.zig").Held {
+    return .{ .ctrl = GetKeyState(0x11) < 0, .alt = GetKeyState(0x12) < 0, .shift = GetKeyState(0x10) < 0, .super = GetKeyState(0x5B) < 0 or GetKeyState(0x5C) < 0 };
+}
+
+// Windows of the app's own.
+
+pub fn registerClass(name: [*:0]const u16, proc: WNDPROC, cursor_: HANDLE) void {
+    const wc: WNDCLASSEXW = .{ .lpfnWndProc = proc, .hInstance = GetModuleHandleW(null), .hCursor = cursor_, .lpszClassName = name };
+    _ = RegisterClassExW(&wc);
+}
+
+/// A hidden, borderless, topmost window covering `r`, in pixels.
+pub fn popup(name: [*:0]const u16, r: geometry.Rect) ?HWND {
     const ws_ex_toolwindow = 0x80;
     const ws_ex_topmost = 0x8;
-    _ = SetWindowLongPtrW(hwnd, gwl_exstyle, GetWindowLongPtrW(hwnd, gwl_exstyle) | ws_ex_toolwindow | ws_ex_topmost);
-    const topmost: isize = -1;
-    const nosize = 0x1;
-    const noactivate = 0x10;
-    const framechanged = 0x20;
-    _ = SetWindowPos(hwnd, topmost, r.x, r.y, 0, 0, nosize | noactivate | framechanged);
-    _ = SetWindowPos(hwnd, topmost, r.x, r.y, r.width, r.height, noactivate);
+    const ws_popup = 0x80000000;
+    return CreateWindowExW(ws_ex_toolwindow | ws_ex_topmost, name, name, ws_popup, r.x, r.y, r.width, r.height, null, null, GetModuleHandleW(null), null);
+}
+
+const gwlp_userdata = -21;
+
+pub fn setOwner(hwnd: HWND, owner: ?*anyopaque) void {
+    _ = SetWindowLongPtrW(hwnd, gwlp_userdata, @bitCast(@intFromPtr(owner)));
+}
+
+pub fn ownerOf(T: type, hwnd: HWND) ?*T {
+    return @ptrFromInt(@as(usize, @bitCast(GetWindowLongPtrW(hwnd, gwlp_userdata))));
+}
+
+pub fn destroyWindow(hwnd: HWND) void {
+    _ = DestroyWindow(hwnd);
+}
+
+pub fn defWindowProc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) LRESULT {
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/// Pixels GDI draws on.
+pub const Bitmap = struct {
+    dc: HANDLE,
+    handle: HANDLE,
+    old: HANDLE,
+    pixels: [*]u8,
+
+    pub fn init(width: i32, height: i32) error{CaptureOutOfMemory}!Bitmap {
+        const dc = CreateCompatibleDC(null) orelse return error.CaptureOutOfMemory;
+        errdefer _ = DeleteDC(dc);
+        // A negative height makes the bitmap top-down.
+        const header: BITMAPINFOHEADER = .{ .biWidth = width, .biHeight = -height };
+        var bits: ?[*]u8 = null;
+        const handle = CreateDIBSection(dc, &header, 0, &bits, null, 0) orelse return error.CaptureOutOfMemory;
+        return .{ .dc = dc, .handle = handle, .old = SelectObject(dc, handle), .pixels = bits.? };
+    }
+
+    pub fn deinit(b: *Bitmap) void {
+        _ = SelectObject(b.dc, b.old);
+        _ = DeleteObject(b.handle);
+        _ = DeleteDC(b.dc);
+    }
+
+    /// Copies a part of `from` to the same place.
+    pub fn copy(b: Bitmap, from: Bitmap, x: i32, y: i32, w: i32, h: i32) void {
+        blit(b.dc, from, x, y, w, h);
+    }
+};
+
+/// Copies a part of `from` to the same place of a device.
+pub fn blit(dc: HANDLE, from: Bitmap, x: i32, y: i32, w: i32, h: i32) void {
+    if (w > 0 and h > 0) _ = BitBlt(dc, x, y, w, h, from.dc, x, y, 0x00CC0020);
+}
+
+pub fn selectObject(dc: HANDLE, obj: HANDLE) HANDLE {
+    return SelectObject(dc, obj);
+}
+
+pub fn deleteObject(obj: HANDLE) void {
+    _ = DeleteObject(obj);
 }
 
 /// Shows a window without activating it.
@@ -214,16 +295,13 @@ pub const Host = struct {
     const class = std.unicode.utf8ToUtf16LeStringLiteral("ScreenshotHost");
     const wm_hotkey = 0x0312;
     const wm_displaychange = 0x007E;
-    const gwlp_userdata = -21;
 
     /// Makes the window; `host` must stay where it is until `deinit`.
     pub fn init(host: *Host) !void {
-        const inst = GetModuleHandleW(null);
-        const wc: WNDCLASSEXW = .{ .lpfnWndProc = wndProc, .hInstance = inst, .lpszClassName = class };
-        _ = RegisterClassExW(&wc);
+        registerClass(class, wndProc, null);
         // A top-level window: message-only windows get no WM_DISPLAYCHANGE.
-        const hwnd = CreateWindowExW(0x80, class, class, 0x80000000, 0, 0, 0, 0, null, null, inst, null) orelse return error.CreateWindow;
-        _ = SetWindowLongPtrW(hwnd, gwlp_userdata, @bitCast(@intFromPtr(host)));
+        const hwnd = CreateWindowExW(0x80, class, class, 0x80000000, 0, 0, 0, 0, null, null, GetModuleHandleW(null), null) orelse return error.CreateWindow;
+        setOwner(hwnd, host);
         host.hwnd = hwnd;
     }
 
@@ -236,19 +314,15 @@ pub const Host = struct {
     }
 
     fn wndProc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) callconv(.winapi) LRESULT {
-        const ptr: usize = @bitCast(GetWindowLongPtrW(hwnd, gwlp_userdata));
-        if (ptr != 0) {
-            const host: *Host = @ptrFromInt(ptr);
-            switch (msg) {
-                wm_hotkey => {
-                    if (wp == 1) host.on_hotkey(host.ctx, .full);
-                    if (wp == 2) host.on_hotkey(host.ctx, .region);
-                    return 0;
-                },
-                wm_displaychange => host.on_displays_changed(host.ctx),
-                else => {},
-            }
-        }
+        if (ownerOf(Host, hwnd)) |host| switch (msg) {
+            wm_hotkey => {
+                if (wp == 1) host.on_hotkey(host.ctx, .full);
+                if (wp == 2) host.on_hotkey(host.ctx, .region);
+                return 0;
+            },
+            wm_displaychange => host.on_displays_changed(host.ctx),
+            else => {},
+        };
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 

@@ -1,5 +1,5 @@
-//! Captured images: the desktop composite, PNG data URLs for the pages,
-//! the PNGs pages export, and image files the user inserts.
+//! Captured images: the desktop composite, a region of it, and the PNGs
+//! that are copied and saved.
 const std = @import("std");
 const geometry = @import("geometry.zig");
 
@@ -38,7 +38,8 @@ pub const Image = struct {
 pub fn composite(gpa: std.mem.Allocator, layout: geometry.Layout, frames: []const Image) !Image {
     if (frames.len != layout.count) return error.MissingFrame;
     var out = try Image.alloc(gpa, @intCast(layout.bounds.width), @intCast(layout.bounds.height));
-    @memset(out.bgra, 0);
+    // Black where no display is.
+    @memset(std.mem.bytesAsSlice(u32, out.bgra), 0xff000000);
     for (layout.list(), frames) |d, frame| {
         const r = layout.pixels(d.bounds);
         const w = @min(frame.width, @as(u32, @intCast(r.width)));
@@ -100,67 +101,6 @@ fn chunk(out: *std.Io.Writer, kind: *const [4]u8, data: []const u8) !void {
     try out.writeInt(u32, crc.final(), .big);
 }
 
-const data_url_prefix = "data:image/png;base64,";
-const b64 = std.base64.standard;
-
-/// The image as a PNG data URL.
-pub fn pngDataUrl(gpa: std.mem.Allocator, img: Image) ![]u8 {
-    const png = try encodePng(gpa, img);
-    defer gpa.free(png);
-    const out = try gpa.alloc(u8, data_url_prefix.len + b64.Encoder.calcSize(png.len));
-    @memcpy(out[0..data_url_prefix.len], data_url_prefix);
-    _ = b64.Encoder.encode(out[data_url_prefix.len..], png);
-    return out;
-}
-
-pub const PngError = error{ InvalidPng, PngSizeMismatch, OutOfMemory };
-
-/// The bytes of an exported PNG data URL, checked to be a PNG of the
-/// capture's size. The image may be rotated a quarter turn, which swaps
-/// its dimensions.
-pub fn decodePngDataUrl(gpa: std.mem.Allocator, value: []const u8, width: i32, height: i32) PngError![]u8 {
-    if (value.len > 180_000_000 or !std.mem.startsWith(u8, value, data_url_prefix)) return error.InvalidPng;
-    const text = value[data_url_prefix.len..];
-    const size = b64.Decoder.calcSizeForSlice(text) catch return error.InvalidPng;
-    const data = try gpa.alloc(u8, size);
-    errdefer gpa.free(data);
-    b64.Decoder.decode(data, text) catch return error.InvalidPng;
-    if (data.len < 33 or !std.mem.eql(u8, data[0..8], png_signature) or !std.mem.eql(u8, data[12..16], "IHDR"))
-        return error.PngSizeMismatch;
-    const w = std.mem.readInt(u32, data[16..20], .big);
-    const h = std.mem.readInt(u32, data[20..24], .big);
-    const cw: u32 = @intCast(width);
-    const ch: u32 = @intCast(height);
-    if (!(w == cw and h == ch) and !(w == ch and h == cw)) return error.PngSizeMismatch;
-    return data;
-}
-
-/// An image file the user chose to insert, base64-encoded for the page,
-/// which inspects its contents before loading it.
-pub const ImportedFile = struct {
-    bytes: []const u8,
-    extension: []const u8,
-};
-
-pub const import_extensions = [_][]const u8{ "png", "jpg", "jpeg", "svg", "webp" };
-pub const image_byte_limit = 20 * 1024 * 1024;
-
-pub fn readImported(arena: std.mem.Allocator, io: std.Io, path: []const u8) !ImportedFile {
-    const dot = std.fs.path.extension(path);
-    const ext = try std.ascii.allocLowerString(arena, if (dot.len > 0) dot[1..] else "");
-    for (import_extensions) |e| {
-        if (std.mem.eql(u8, e, ext)) break;
-    } else return error.InvalidImageType;
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(image_byte_limit + 1)) catch |err| switch (err) {
-        error.StreamTooLong => return error.ImageTooLarge,
-        else => return error.ImageUnreadable,
-    };
-    if (data.len == 0 or data.len > image_byte_limit) return error.ImageTooLarge;
-    const encoded = try arena.alloc(u8, b64.Encoder.calcSize(data.len));
-    _ = b64.Encoder.encode(encoded, data);
-    return .{ .bytes = encoded, .extension = ext };
-}
-
 const testing = std.testing;
 
 fn solid(gpa: std.mem.Allocator, w: u32, h: u32, b: u8, g: u8, r: u8) !Image {
@@ -185,14 +125,14 @@ test "frames go where their displays are" {
     try testing.expectEqual(@as(u32, 3), out.width);
     try testing.expectEqual(@as(u32, 2), out.height);
     try testing.expectEqualSlices(u8, &.{ 9, 9, 9, 255, 1, 2, 3, 255, 1, 2, 3, 255 }, out.bgra[0..12]);
-    try testing.expectEqualSlices(u8, &.{ 9, 9, 9, 255, 0, 0, 0, 0 }, out.bgra[12..20]);
+    try testing.expectEqualSlices(u8, &.{ 9, 9, 9, 255, 0, 0, 0, 255 }, out.bgra[12..20]);
 
     var part = try out.crop(gpa, .{ .x = 1, .y = 0, .width = 2, .height = 1 });
     defer part.deinit(gpa);
     try testing.expectEqualSlices(u8, a.bgra, part.bgra);
 }
 
-test "an encoded PNG inflates to its filtered rows and passes the export check" {
+test "an encoded PNG inflates to its filtered rows" {
     const gpa = testing.allocator;
     var img = try solid(gpa, 3, 2, 10, 20, 30);
     defer img.deinit(gpa);
@@ -210,33 +150,4 @@ test "an encoded PNG inflates to its filtered rows and passes the export check" 
     var rows: [20]u8 = undefined;
     try inflate.reader.readSliceAll(&rows);
     try testing.expectEqualSlices(u8, &.{ 1, 30, 20, 10, 225, 236, 246, 31, 20, 10 }, rows[0..10]);
-
-    const url = try pngDataUrl(gpa, img);
-    defer gpa.free(url);
-    const back = try decodePngDataUrl(gpa, url, 3, 2);
-    defer gpa.free(back);
-    try testing.expectEqualSlices(u8, png, back);
-    const turned = try decodePngDataUrl(gpa, url, 2, 3);
-    gpa.free(turned);
-    try testing.expectError(error.PngSizeMismatch, decodePngDataUrl(gpa, url, 3, 3));
-    try testing.expectError(error.InvalidPng, decodePngDataUrl(gpa, "data:image/jpeg;base64,AAAA", 3, 2));
-    try testing.expectError(error.InvalidPng, decodePngDataUrl(gpa, "data:image/png;base64,!!", 3, 2));
-}
-
-test "only images of the allowed types and size are imported" {
-    const io = testing.io;
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-    try tmp.dir.writeFile(io, .{ .sub_path = "a.PNG", .data = "png" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "a.gif", .data = "gif" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "empty.jpg", .data = "" });
-    const got = try readImported(a, io, try std.fs.path.join(a, &.{ dir, "a.PNG" }));
-    try testing.expectEqualStrings("png", got.extension);
-    try testing.expectEqualStrings("cG5n", got.bytes);
-    try testing.expectError(error.InvalidImageType, readImported(a, io, try std.fs.path.join(a, &.{ dir, "a.gif" })));
-    try testing.expectError(error.ImageTooLarge, readImported(a, io, try std.fs.path.join(a, &.{ dir, "empty.jpg" })));
 }

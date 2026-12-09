@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: hunghg255/myzig
-          ref: ba422baa509cf881aa260b0cab1a95d61edef147
+          ref: 42908ee95fe8d17b62d9e39841d35716e5d3c2fb
           path: myzig
           persist-credentials: false
       - name: Validate tag before installing dependencies
@@ -60,8 +60,6 @@ jobs:
           cache-dependency-path: screenshot/pnpm-lock.yaml
       - name: Install pinned dependencies
         run: pnpm install --frozen-lockfile
-      - name: Typecheck
-        run: pnpm typecheck
       - name: Unit tests
         run: pnpm test
       - name: Build application and installer

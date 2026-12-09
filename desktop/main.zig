@@ -1,74 +1,50 @@
 //! Screenshot is a private, local screenshot and annotation tool. Captures
 //! stay in memory until the user copies or saves them.
 //!
-//! Everything here runs on the main thread: bound methods, page events,
-//! timers, tray clicks and global shortcuts. Modal dialogs run a nested
-//! loop, so the busy flags keep calls from overlapping them.
+//! Everything here runs on the main thread: window events, timers, tray
+//! clicks and global shortcuts. What a view or a window asks for runs from
+//! a timer (`State.later`), where windows may close; file dialogs run a
+//! nested loop, so what follows one checks that its capture is still there.
 const std = @import("std");
 const myzig = @import("myzig");
-const assets = @import("assets");
+const d2d = @import("d2d.zig");
+const editor_mod = @import("editor/editor.zig");
+const assets = @import("editor/assets.zig");
+const editor_view = @import("editor/view.zig");
 const geometry = @import("geometry.zig");
 const image = @import("image.zig");
+const overlay = @import("overlay.zig");
 const settings = @import("settings.zig");
+const settings_view = @import("settings_view.zig");
 const win32 = @import("win32.zig");
-const service = @import("service.zig");
 
 const Window = myzig.Window;
-const Rect = geometry.Rect;
+const Editor = editor_mod.Editor;
+const ui = myzig.ui;
+
+const theme = (ui.Palette{ .base = .neutral }).theme(true);
 
 pub const CaptureMode = enum { full, region };
-
-/// The image a capture window shows.
-pub const CaptureData = struct {
-    id: []const u8,
-    image: []const u8,
-    width: i32,
-    height: i32,
-    mode: CaptureMode,
-    overlayBounds: ?Rect = null,
-};
-
-/// Tells the region overlays the selected desktop rectangle, or null.
-pub const SelectionChanged = myzig.Event("selection-changed", ?Rect);
-
-pub const Id = [32]u8;
-
-const Overlay = struct {
-    win: *Window,
-    bounds: Rect,
-    image: []u8,
-    ready: bool = false,
-};
-
-const Selection = struct {
-    owner: *Window,
-    start: geometry.Point,
-    /// Tells this selection's timer from an earlier one's.
-    serial: u32,
-};
 
 pub const State = struct {
     app: *myzig.App,
     gpa: std.mem.Allocator,
     io: std.Io,
-    dev_url: ?[]const u8 = null,
 
     settings_window: ?*Window = null,
-    settings_shown: bool = false,
-    /// The editor, or the first overlay while a region is selected.
-    capture_window: ?*Window = null,
-    editor_shown: bool = false,
-    overlays: std.ArrayList(Overlay) = .empty,
-    overlays_shown: bool = false,
+    settings_page: settings_view.Settings,
 
-    session: ?Id = null,
-    image: ?image.Image = null,
-    /// The editor's image as a data URL; `data.image` points at it.
-    image_url: []u8 = &.{},
-    data: ?CaptureData = null,
-    layout: ?geometry.Layout = null,
-    selection: ?Selection = null,
+    /// The capture under way, if not 0.
+    session: u32 = 0,
     serial: u32 = 0,
+    layout: ?geometry.Layout = null,
+    /// What was captured: the whole desktop while a region is selected.
+    image: ?image.Image = null,
+    selector: ?*overlay.Selector = null,
+    /// The region selected, in desktop pixels.
+    region: ?geometry.Rect = null,
+    editor: ?*Editor = null,
+    editor_window: ?*Window = null,
 
     settings: settings.Owned,
     warning: std.ArrayList(u8) = .empty,
@@ -76,60 +52,36 @@ pub const State = struct {
     registered: bool = false,
     host: win32.Host,
     tray: ?*myzig.Tray = null,
-
-    output_busy: bool = false,
-    import_busy: bool = false,
     quitting: bool = false,
 
-    fn sessionIs(s: *const State, id: []const u8) bool {
-        const cur = s.session orelse return false;
-        return std.mem.eql(u8, &cur, id);
-    }
-
-    pub fn assertSession(s: *const State, id: []const u8) error{SessionEnded}!void {
-        if (id.len == 0 or !s.sessionIs(id) or s.image == null or s.data == null) return error.SessionEnded;
-    }
-
-    pub fn setWarning(s: *State, text: []const u8) void {
-        s.warning.clearRetainingCapacity();
-        s.warning.appendSlice(s.gpa, text) catch {};
-    }
-
     fn addWarning(s: *State, text: []const u8) void {
+        if (text.len == 0) return;
         if (s.warning.items.len > 0) s.warning.append(s.gpa, ' ') catch {};
         s.warning.appendSlice(s.gpa, text) catch {};
+        s.settings_page.say(s.warning.items, true);
     }
 
-    // Windows.
+    // The settings window.
 
-    fn createWindow(s: *State, view: []const u8, overlay: bool) !*Window {
-        const url = if (std.mem.eql(u8, view, "settings")) "/#settings" else if (std.mem.eql(u8, view, "editor")) "/#editor" else "/#region";
-        const is_settings = std.mem.eql(u8, view, "settings");
-        return s.app.newWindow(.{
-            .title = "Screenshot",
-            .width = if (is_settings) 680 else 1120,
-            .height = if (is_settings) 600 else 780,
-            .min_width = if (overlay) 0 else 640,
-            .min_height = if (overlay) 0 else 480,
-            .visible = false,
-            .resizable = !overlay,
-            .title_bar = if (overlay) .frameless else .default,
-            .skip_taskbar = overlay,
-            .always_on_top = overlay,
-            .on_close = .{ .ctx = s, .func = closed },
-            .on_close_request = if (is_settings) .of(s, State.closeSettings) else null,
-            .content = .{ .page = .{ .url = url, .assets = &assets.files, .on_event = .of(s, State.onPage) } },
-        });
-    }
-
-    pub fn showSettings(s: *State) void {
+    fn showSettings(s: *State) void {
         if (s.settings_window) |w| {
             w.show();
             w.focus();
             return;
         }
-        s.settings_shown = false;
-        s.settings_window = s.createWindow("settings", false) catch |err| return report(err);
+        const w = s.app.newWindow(.{
+            .title = "Screenshot",
+            .width = 680,
+            .height = 600,
+            .min_width = 640,
+            .min_height = 480,
+            .theme = theme,
+            .on_close_request = .of(s, State.closeSettings),
+            .content = .{ .view = ui.View.init(&s.settings_page, settings_view.view) },
+        }) catch |err| return report(err);
+        s.settings_window = w;
+        if (win32.hwndOf(w)) |h| win32.hook(h, .{ .ctx = s, .func = onWindowMessage });
+        if (!s.app.headless()) w.focus();
     }
 
     fn closeSettings(s: *State, w: *Window) bool {
@@ -138,131 +90,55 @@ pub const State = struct {
         return false;
     }
 
-    fn showEditor(s: *State) void {
-        s.closeCaptureWindows();
-        s.editor_shown = false;
-        s.capture_window = s.createWindow("editor", false) catch |err| {
-            s.clearCapture();
-            return report(err);
-        };
-    }
-
-    /// A window went: forget it, and end its capture.
-    fn closed(ctx: *anyopaque, w: *Window) void {
+    fn onSettingsRequest(ctx: *anyopaque, r: settings_view.Request) void {
         const s: *State = @ptrCast(@alignCast(ctx));
-        if (s.settings_window == w) s.settings_window = null;
-        var ours = s.capture_window == w;
-        if (ours) s.capture_window = null;
-        for (s.overlays.items, 0..) |o, i| if (o.win == w) {
-            s.gpa.free(o.image);
-            _ = s.overlays.swapRemove(i);
-            ours = true;
-            break;
+        s.later(1, switch (r) {
+            .full => .begin_full,
+            .region => .begin_region,
+            .apply => .apply_shortcuts,
+        });
+    }
+
+    /// Registers the shortcuts the settings window shows, and saves them.
+    fn applyShortcuts(s: *State) !void {
+        const next = s.settings_page.chosen();
+        const old = if (s.registered) s.settings.value.shortcuts else null;
+        try settings.replaceShortcuts(&s.host, old, next);
+        var updated = s.settings.value;
+        updated.shortcuts = next;
+        settings.persist(s.gpa, s.io, s.config_path, updated) catch {
+            settings.replaceShortcuts(&s.host, next, old orelse s.settings.value.shortcuts) catch {};
+            return error.SettingsNotSaved;
         };
-        if (ours) if (s.session) |id| s.later(1, id, .clear);
-    }
-
-    /// Closes the editor and the overlays. Their `closed` finds them gone.
-    fn closeCaptureWindows(s: *State) void {
-        s.selection = null;
-        var windows: [geometry.Layout.max_displays + 1]*Window = undefined;
-        var n: usize = 0;
-        for (s.overlays.items) |o| {
-            windows[n] = o.win;
-            n += 1;
-            s.gpa.free(o.image);
-        }
-        s.overlays.clearRetainingCapacity();
-        if (s.capture_window) |w| if (std.mem.indexOfScalar(*Window, windows[0..n], w) == null) {
-            windows[n] = w;
-            n += 1;
-        };
-        s.capture_window = null;
-        for (windows[0..n]) |w| w.close();
-    }
-
-    pub fn clearCapture(s: *State) void {
-        s.session = null;
-        s.data = null;
-        s.layout = null;
-        if (s.image) |*img| img.deinit(s.gpa);
-        s.image = null;
-        s.gpa.free(s.image_url);
-        s.image_url = &.{};
-        s.closeCaptureWindows();
-    }
-
-    fn onPage(s: *State, w: *Window, e: myzig.PageEvent) void {
-        switch (e) {
-            .will_navigate => |nav| if (!s.ownUrl(nav.url)) {
-                nav.cancel = true;
-            },
-            .new_window => |req| req.handled = true,
-            .permission => |req| req.allow = false,
-            .dom_ready => s.ready(w),
-            .load_failed => if (s.isCaptureWindow(w)) if (s.session) |id| s.later(1, id, .clear),
-            else => {},
-        }
-    }
-
-    fn ready(s: *State, w: *Window) void {
-        if (s.settings_window == w and !s.settings_shown) {
-            s.settings_shown = true;
-            w.show();
-            w.focus();
-        } else if (s.capture_window == w and s.overlays.items.len == 0 and !s.editor_shown) {
-            s.editor_shown = true;
-            w.show();
-            w.focus();
-        } else for (s.overlays.items) |*o| if (o.win == w) {
-            o.ready = true;
-            s.showOverlays();
-        };
-    }
-
-    /// The app's own pages, or those of `myzig dev`'s server.
-    fn ownUrl(s: *const State, url: []const u8) bool {
-        if (std.mem.startsWith(u8, url, "http://myzig.localhost/") or std.mem.startsWith(u8, url, "myzig://")) return true;
-        const dev = s.dev_url orelse return false;
-        return std.mem.startsWith(u8, url, std.mem.trimEnd(u8, dev, "/"));
-    }
-
-    pub fn isCaptureWindow(s: *const State, w: *Window) bool {
-        return s.capture_window == w or s.overlayOf(w) != null;
-    }
-
-    pub fn overlayOf(s: *const State, w: *Window) ?*Overlay {
-        for (s.overlays.items) |*o| if (o.win == w) return o;
-        return null;
+        try s.settings.set(s.gpa, updated);
+        s.registered = true;
+        s.warning.clearRetainingCapacity();
     }
 
     // Capturing.
 
-    /// Starts a capture of every display: errors that come before the
-    /// screen is copied are the caller's, later ones are reported.
-    pub fn beginCapture(s: *State, mode: CaptureMode) !void {
-        if (s.session != null) {
+    /// Starts a capture of every display.
+    fn beginCapture(s: *State, mode: CaptureMode, from_tray: bool) !void {
+        if (s.session != 0) {
             // A new capture replaces the current one, unless the screen is
-            // still being copied or a save or import dialog is open.
-            if (s.data == null or s.output_busy or s.import_busy) {
-                if (s.capture_window) |w| {
-                    w.show();
-                    w.focus();
-                }
+            // still being copied or a file dialog is open.
+            if (s.selector != null) return;
+            const e = s.editor orelse return;
+            if (e.busy) {
+                if (s.editor_window) |w| w.focus();
                 return;
             }
-            s.clearCapture();
         }
         const layout = try win32.desktopLayout();
-        var id: Id = undefined;
-        var raw: [16]u8 = undefined;
-        s.io.random(&raw);
-        _ = std.fmt.bufPrint(&id, "{x}", .{&raw}) catch unreachable;
-        s.session = id;
-        s.layout = layout;
+        // What shows now must be gone from the screen before it is copied.
+        const visible = s.editor_window != null or if (s.settings_window) |w| w.isVisible() else false;
+        s.clearCapture();
         if (s.settings_window) |w| w.hide();
-        // Let the settings window disappear before copying the screen.
-        s.later(220, id, if (mode == .full) .copy_full else .copy_region);
+        s.serial +%= 1;
+        if (s.serial == 0) s.serial = 1;
+        s.session = s.serial;
+        s.layout = layout;
+        s.later(if (visible or from_tray) 220 else 1, if (mode == .full) .copy_full else .copy_region);
     }
 
     fn copyScreen(s: *State, mode: CaptureMode) !void {
@@ -274,180 +150,260 @@ pub const State = struct {
             frames[n] = try win32.captureDisplay(s.gpa, d);
             n += 1;
         }
-        var desktop = try image.composite(s.gpa, layout, frames[0..n]);
-        const id = s.session.?;
-        if (mode == .full) {
-            s.image_url = image.pngDataUrl(s.gpa, desktop) catch |err| {
-                desktop.deinit(s.gpa);
-                return err;
-            };
-            s.image = desktop;
-            s.data = .{ .id = &s.session.?, .image = s.image_url, .width = layout.bounds.width, .height = layout.bounds.height, .mode = .full };
-            return s.showEditor();
-        }
-        // From here clearCapture frees what is made.
-        s.image = desktop;
-        s.data = .{ .id = &s.session.?, .image = "", .width = layout.bounds.width, .height = layout.bounds.height, .mode = .region };
-        s.overlays_shown = false;
-        for (layout.list(), frames[0..n]) |d, f| {
-            const url = try image.pngDataUrl(s.gpa, f);
-            errdefer s.gpa.free(url);
-            const w = try s.createWindow("region", true);
-            s.overlays.append(s.gpa, .{ .win = w, .bounds = d.bounds, .image = url }) catch |err| {
-                w.close();
-                return err;
-            };
-            if (s.capture_window == null) s.capture_window = w;
-            if (win32.hwndOf(w)) |h| win32.placeOverlay(h, d.bounds);
-        }
-        s.later(10_000, id, .overlay_timeout);
+        s.image = try image.composite(s.gpa, layout, frames[0..n]);
+        if (mode == .full) return s.showEditor();
+        s.selector = try .create(s.gpa, layout, frames[0..n], .{ .ctx = s, .selected = onSelected, .cancelled = onCancelled });
     }
 
-    /// Shows the overlays once every one is ready, with the keyboard in the
-    /// one under the cursor.
-    fn showOverlays(s: *State) void {
-        if (s.overlays_shown) return;
-        for (s.overlays.items) |o| if (!o.ready) return;
-        s.overlays_shown = true;
-        const at = win32.cursor();
-        var focused = s.capture_window;
-        for (s.overlays.items) |o| {
-            if (win32.hwndOf(o.win)) |h| {
-                win32.placeOverlay(h, o.bounds);
-                win32.showInactive(h);
-            }
-            if (o.bounds.contains(at)) focused = o.win;
-        }
-        if (focused) |w| w.focus();
+    fn onSelected(ctx: *anyopaque, r: geometry.Rect) void {
+        const s: *State = @ptrCast(@alignCast(ctx));
+        s.region = r;
+        s.later(1, .crop);
     }
 
-    pub fn finishCrop(s: *State, id: []const u8, r: Rect) !void {
-        try s.assertSession(id);
-        const data = s.data.?;
-        var valid = data.mode == .region and s.layout != null and geometry.validRect(r, data.width, data.height);
-        if (valid) {
-            const layout = s.layout.?;
-            valid = false;
-            for (layout.list()) |d| valid = valid or geometry.intersects(r, layout.pixels(d.bounds));
-        }
-        if (!valid) return error.InvalidRegion;
-        var cropped = try s.image.?.crop(s.gpa, r);
-        errdefer cropped.deinit(s.gpa);
-        const url = try image.pngDataUrl(s.gpa, cropped);
-        s.image.?.deinit(s.gpa);
-        s.image = cropped;
-        s.gpa.free(s.image_url);
-        s.image_url = url;
-        s.data = .{ .id = &s.session.?, .image = url, .width = r.width, .height = r.height, .mode = .full };
-        s.showEditor();
+    fn onCancelled(ctx: *anyopaque) void {
+        const s: *State = @ptrCast(@alignCast(ctx));
+        s.later(1, .clear);
     }
 
-    // Selecting a region.
-
-    pub fn startSelection(s: *State, owner: *Window) !void {
-        if (s.selection != null) return error.SelectionActive;
-        if (!s.displaysUnchanged()) return error.DisplaysChanged;
-        s.serial +%= 1;
-        const start = win32.cursor();
-        s.selection = .{ .owner = owner, .start = start, .serial = s.serial };
-        s.broadcastSelection(s.layout.?.region(start, start));
-        s.later(16, s.session.?, .selection_tick);
+    fn crop(s: *State) !void {
+        const r = s.layout.?.pixels(s.region orelse return);
+        const whole = &s.image.?;
+        if (!geometry.validRect(r, @intCast(whole.width), @intCast(whole.height))) return error.InvalidRegion;
+        const part = try whole.crop(s.gpa, r);
+        whole.deinit(s.gpa);
+        s.image = part;
+        s.closeSelector();
+        try s.showEditor();
     }
 
-    /// Ends the selection; the rectangle in composite pixels.
-    pub fn endSelection(s: *State, owner: *Window) !Rect {
-        const sel = s.selection orelse return error.NoSelection;
-        if (sel.owner != owner) return error.NoSelection;
-        const layout = s.layout.?;
-        const r = layout.pixels(layout.region(sel.start, win32.cursor()));
-        s.selection = null;
-        s.broadcastSelection(null);
-        return r;
+    fn showEditor(s: *State) !void {
+        const e = try Editor.create(s.gpa, s.image.?, .{ .ctx = s, .request = onEditorRequest });
+        s.editor = e;
+        const w = try s.app.newWindow(.{
+            .title = "Screenshot",
+            .width = 1120,
+            .height = 780,
+            .min_width = 640,
+            .min_height = 480,
+            .theme = theme,
+            .on_close = .{ .ctx = s, .func = editorClosed },
+            .content = .{ .view = ui.View.init(e, editor_view.view) },
+        });
+        s.editor_window = w;
+        if (win32.hwndOf(w)) |h| win32.hook(h, .{ .ctx = s, .func = onWindowMessage });
+        if (!s.app.headless()) w.focus();
     }
 
-    fn broadcastSelection(s: *State, r: ?Rect) void {
-        for (s.overlays.items) |o| SelectionChanged.emit(o.win, r);
+    /// The user closed the editor: that ends its capture.
+    fn editorClosed(ctx: *anyopaque, w: *Window) void {
+        const s: *State = @ptrCast(@alignCast(ctx));
+        if (s.editor_window != w) return;
+        s.editor_window = null;
+        s.later(1, .clear);
     }
 
-    fn selectionTick(s: *State) void {
-        const sel = s.selection orelse return;
-        s.broadcastSelection(s.layout.?.region(sel.start, win32.cursor()));
-        s.later(16, s.session.?, .selection_tick);
+    fn closeSelector(s: *State) void {
+        const sel = s.selector orelse return;
+        s.selector = null;
+        sel.destroy();
     }
 
-    fn displaysUnchanged(s: *State) bool {
-        const now = win32.desktopLayout() catch return false;
-        return now.same(&(s.layout orelse return false));
+    fn clearCapture(s: *State) void {
+        s.session = 0;
+        s.closeSelector();
+        // `editorClosed` finds it gone.
+        const w = s.editor_window;
+        s.editor_window = null;
+        if (w) |x| x.close();
+        if (s.editor) |e| e.destroy();
+        s.editor = null;
+        if (s.image) |*img| img.deinit(s.gpa);
+        s.image = null;
+        s.layout = null;
+        s.region = null;
+    }
+
+    // What the editor asks for.
+
+    fn onEditorRequest(ctx: *anyopaque, r: editor_mod.Request) void {
+        const s: *State = @ptrCast(@alignCast(ctx));
+        s.later(1, switch (r) {
+            .cancel => .clear,
+            .copy => .copy,
+            .save => .save,
+            .insert => .insert,
+            .insert_background => .insert_background,
+        });
+    }
+
+    fn png(s: *State, e: *Editor) ![]u8 {
+        var out = try e.output();
+        defer out.deinit(s.gpa);
+        return image.encodePng(s.gpa, out);
+    }
+
+    fn copy(s: *State, e: *Editor) !void {
+        const bytes = try s.png(e);
+        defer s.gpa.free(bytes);
+        myzig.clipboard.writeImage(s.gpa, bytes) catch return error.ClipboardUnavailable;
+        e.saySuccess("Image copied to clipboard.");
+    }
+
+    fn save(s: *State, e: *Editor, id: u32) !void {
+        const bytes = try s.png(e);
+        defer s.gpa.free(bytes);
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const directory = s.settings.value.lastDirectory orelse win32.picturesDir(arena) orelse "";
+        const name = try fileName(arena, s.io);
+        const start = if (directory.len > 0) try std.fs.path.join(arena, &.{ directory, name }) else name;
+        const path = try myzig.dialog.save(s.gpa, .{ .title = "Save screenshot", .name = start, .extensions = &.{"png"}, .create_directories = true });
+        defer if (path) |p| s.gpa.free(p);
+        if (s.session != id) return;
+        const chosen = path orelse return e.say("Save cancelled. Your image is still here.");
+        const target = if (std.ascii.endsWithIgnoreCase(chosen, ".png")) chosen else try std.fmt.allocPrint(arena, "{s}.png", .{chosen});
+        std.Io.Dir.cwd().writeFile(s.io, .{ .sub_path = target, .data = bytes }) catch return error.SaveFailed;
+        e.saySuccess("PNG saved.");
+        var next = s.settings.value;
+        next.lastDirectory = std.fs.path.dirname(target);
+        s.settings.set(s.gpa, next) catch return;
+        settings.persist(s.gpa, s.io, s.config_path, s.settings.value) catch
+            s.addWarning("Image saved, but the last folder could not be remembered.");
+    }
+
+    fn insert(s: *State, e: *Editor, id: u32, background: bool) !void {
+        const paths = try myzig.dialog.open(s.gpa, .{ .title = "Insert image", .extensions = &assets.extensions });
+        defer if (paths) |p| myzig.dialog.freePaths(s.gpa, p);
+        if (s.session != id) return;
+        const list = paths orelse return e.say("Image selection cancelled.");
+        if (list.len == 0) return e.say("Image selection cancelled.");
+        e.insert(s.io, list[0], background);
     }
 
     // Timers.
 
-    const Step = enum { clear, copy_full, copy_region, overlay_timeout, selection_tick };
+    const Step = enum { begin_full, begin_region, apply_shortcuts, clear, copy_full, copy_region, crop, copy, save, insert, insert_background };
 
     const Later = struct {
         state: *State,
-        id: Id,
+        session: u32,
         step: Step,
-        serial: u32,
 
         fn run(ctx: ?*anyopaque) callconv(.c) void {
             const l: *Later = @ptrCast(@alignCast(ctx.?));
             const s = l.state;
-            defer s.gpa.destroy(l);
-            if (!s.sessionIs(&l.id)) return;
-            switch (l.step) {
+            const id = l.session;
+            const step = l.step;
+            s.gpa.destroy(l);
+            switch (step) {
+                .begin_full, .begin_region => return s.beginCapture(if (step == .begin_full) .full else .region, true) catch |err| s.sayInSettings(err),
+                .apply_shortcuts => {
+                    if (s.applyShortcuts()) s.settings_page.say("Shortcuts registered and saved.", false) else |err| s.sayInSettings(err);
+                    if (s.settings_window) |w| w.redraw();
+                    return;
+                },
+                else => {},
+            }
+            // The rest is of a capture, which may have ended.
+            if (id == 0 or s.session != id) return;
+            switch (step) {
                 .clear => s.clearCapture(),
-                .copy_full, .copy_region => s.copyScreen(if (l.step == .copy_full) .full else .region) catch |err| {
-                    s.clearCapture();
-                    report(err);
+                .copy_full, .copy_region, .crop => {
+                    const r = if (step == .crop) s.crop() else s.copyScreen(if (step == .copy_full) .full else .region);
+                    r catch |err| {
+                        s.clearCapture();
+                        report(err);
+                    };
                 },
-                .overlay_timeout => if (!s.overlays_shown) {
-                    s.clearCapture();
-                    report(error.CaptureTimedOut);
+                else => {
+                    const e = s.editor orelse return;
+                    const r = switch (step) {
+                        .copy => s.copy(e),
+                        .save => s.save(e, id),
+                        else => s.insert(e, id, step == .insert_background),
+                    };
+                    // A dialog ran a loop: the capture may have ended there.
+                    if (s.session != id) return;
+                    r catch |err| e.say(message(err));
+                    e.busy = false;
+                    if (s.editor_window) |w| w.redraw();
                 },
-                .selection_tick => if (s.selection) |sel| if (sel.serial == l.serial) s.selectionTick(),
             }
         }
     };
 
-    fn later(s: *State, ms: u64, id: Id, step: Step) void {
+    /// Runs a step once the window, view or menu asking for it is done.
+    fn later(s: *State, ms: u64, step: Step) void {
         const l = s.gpa.create(Later) catch return;
-        l.* = .{ .state = s, .id = id, .step = step, .serial = s.serial };
+        l.* = .{ .state = s, .session = s.session, .step = step };
         myzig.App.after(ms, l, Later.run);
+    }
+
+    fn sayInSettings(s: *State, err: anyerror) void {
+        s.settings_page.say(message(err), true);
+        if (s.settings_window) |w| if (w.isVisible()) return w.redraw();
+        report(err);
     }
 
     // The tray, shortcuts and the system.
 
-    fn startFull(s: *State) void {
-        s.beginCapture(.full) catch |err| report(err);
-    }
-
-    fn startRegion(s: *State) void {
-        s.beginCapture(.region) catch |err| report(err);
+    /// Messages myzig's windows don't take as the app needs them: the
+    /// editor's cursors, and the keys a shortcut's field records.
+    fn onWindowMessage(ctx: *anyopaque, hwnd: win32.HWND, msg: u32, wp: usize, lp: isize) ?isize {
+        const s: *State = @ptrCast(@alignCast(ctx));
+        const wm_setcursor = 0x20;
+        if (msg == wm_setcursor and lp & 0xffff == 1) {
+            const e = s.editor orelse return null;
+            const w = s.editor_window orelse return null;
+            if (win32.hwndOf(w) != hwnd) return null;
+            win32.setCursor(switch (e.cursor) {
+                .none => return null,
+                .arrow => 32512,
+                .cross => 32515,
+                .nwse => 32642,
+                .nesw => 32643,
+                .we => 32644,
+                .ns => 32645,
+                .move => 32646,
+                .hand => 32649,
+            });
+            return 1;
+        }
+        // Print Screen only tells when it goes up.
+        const down = msg == 0x100 or msg == 0x104;
+        if (down or (msg == 0x101 and wp == 0x2C)) {
+            const w = s.settings_window orelse return null;
+            if (win32.hwndOf(w) != hwnd or !s.settings_page.key(@intCast(wp), win32.held())) return null;
+            w.redraw();
+            return 0;
+        }
+        return null;
     }
 
     fn onHotkey(ctx: *anyopaque, action: settings.Action) void {
         const s: *State = @ptrCast(@alignCast(ctx));
-        switch (action) {
-            .full => s.startFull(),
-            .region => s.startRegion(),
-        }
+        s.beginCapture(if (action == .full) .full else .region, false) catch |err| report(err);
     }
 
     fn onDisplaysChanged(ctx: *anyopaque) void {
         const s: *State = @ptrCast(@alignCast(ctx));
-        const id = s.session orelse return;
-        if (s.displaysUnchanged()) return;
-        s.later(1, id, .clear);
+        // An open editor keeps its image.
+        if (s.session == 0 or s.editor != null) return;
+        if (win32.desktopLayout()) |now| {
+            if (now.same(&(s.layout orelse return))) return;
+        } else |_| {}
+        s.later(1, .clear);
         report(error.DisplaysChanged);
     }
 
     fn trayFull(s: *State, _: *myzig.menu.Item) void {
-        s.startFull();
+        s.later(1, .begin_full);
     }
 
     fn trayRegion(s: *State, _: *myzig.menu.Item) void {
-        s.startRegion();
+        s.later(1, .begin_region);
     }
 
     fn traySettings(s: *State, _: *myzig.menu.Item) void {
@@ -460,26 +416,54 @@ pub const State = struct {
     }
 
     fn secondInstance(s: *State, _: myzig.SecondInstance) void {
-        if (s.capture_window) |w| {
+        if (s.editor_window) |w| {
             w.show();
             w.focus();
-        } else s.showSettings();
+        } else if (s.selector == null) s.showSettings();
+    }
+
+    /// Opens the editor on a PNG file, to see it without capturing (tests).
+    fn openFile(s: *State, path: []const u8) !void {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(s.io, path, s.gpa, .limited(64 << 20));
+        defer s.gpa.free(bytes);
+        var g = try d2d.Graphics.init();
+        defer g.deinit();
+        const px = try g.decode(s.gpa, bytes, &@import("editor/model.zig").validImageSize);
+        s.image = .{ .width = px.width, .height = px.height, .bgra = px.bgra };
+        s.session = 1;
+        try s.showEditor();
     }
 };
 
+/// "Screenshot-2026-10-20T04-43-07-123Z.png", in UTC.
+fn fileName(arena: std.mem.Allocator, io: std.Io) ![]const u8 {
+    const ms: u64 = @intCast(@max(0, std.Io.Clock.real.now(io).toMilliseconds()));
+    const es: std.time.epoch.EpochSeconds = .{ .secs = ms / 1000 };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.allocPrint(arena, "Screenshot-{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}-{d:0>2}-{d:0>2}-{d:0>3}Z.png", .{
+        yd.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(), ms % 1000,
+    });
+}
+
 /// The user-facing message of an error.
-pub fn message(err: anyerror) []const u8 {
+fn message(err: anyerror) []const u8 {
     return switch (err) {
         error.NoDisplays => "No connected displays.",
         error.InvalidDisplayGeometry => "Invalid display geometry.",
         error.DesktopTooLarge => "The combined desktop is too large (maximum 32 megapixels and 16384 pixels per edge). Reduce display resolution and try again.",
         error.DisplayUnavailable => "The selected display is no longer available.",
         error.CaptureUnavailable => "Screen capture is not available.",
-        error.CaptureOutOfMemory, error.OutOfMemory => "Not enough memory to capture the display.",
+        error.CaptureOutOfMemory => "Not enough memory to capture the display.",
         error.CaptureIncomplete => "The display did not provide a full-resolution frame.",
-        error.CaptureTimedOut => "Screen capture timed out.",
         error.DisplaysChanged => "Display configuration changed. Please capture again.",
-        else => "Operation failed. Please try again.",
+        error.InvalidRegion => "Select a non-empty region containing a screen.",
+        error.InvalidShortcuts => "Use two different shortcuts with a modifier and a letter, number or function key.",
+        error.ShortcutInUse => "A shortcut is already in use by another app.",
+        error.ShortcutRestoreFailed => "Could not restore the shortcuts. Open Settings and choose available shortcuts.",
+        error.SettingsNotSaved => "Could not save the settings.",
+        else => editor_mod.message(err),
     };
 }
 
@@ -491,7 +475,6 @@ pub fn main(init: std.process.Init) !void {
     win32.perMonitorDpi();
     const gpa = init.gpa;
     const io = init.io;
-    var srv: service.Screenshot = .{};
     var holder: Holder = .{};
     const app = try myzig.App.create(init, .{
         .name = "Screenshot",
@@ -501,9 +484,8 @@ pub fn main(init: std.process.Init) !void {
         .on_second_instance = .of(&holder, Holder.second),
     });
     defer app.destroy();
-    try app.bind(&srv);
-    try app.registerEvent(SelectionChanged);
     if (!app.requestSingleInstanceLock()) return;
+    ui.app_icons.* = editor_view.icons;
 
     const dir = if (init.environ_map.get("SCREENSHOT_TEST_USER_DATA")) |d| try gpa.dupe(u8, d) else try myzig.appPath(gpa, .data, "Screenshot");
     defer gpa.free(dir);
@@ -515,33 +497,37 @@ pub fn main(init: std.process.Init) !void {
         .app = app,
         .gpa = gpa,
         .io = io,
-        .dev_url = init.environ_map.get("MYZIG_DEV_URL"),
         .settings = loaded.settings,
+        .settings_page = .{ .host = .{ .ctx = undefined, .request = State.onSettingsRequest } },
         .config_path = config_path,
         .host = .{ .ctx = undefined, .on_hotkey = State.onHotkey, .on_displays_changed = State.onDisplaysChanged },
     };
     state.host.ctx = &state;
+    state.settings_page.host.ctx = &state;
+    state.settings_page.show(state.settings.value.shortcuts);
     defer {
         state.quitting = true;
         state.clearCapture();
-        // Its windows go before it does: their `closed` reads it.
+        // Its window goes before it does.
         if (state.settings_window) |w| w.close();
         state.host.deinit();
         state.settings.deinit(gpa);
         state.warning.deinit(gpa);
-        state.overlays.deinit(gpa);
     }
-    srv.state = &state;
     holder.state = &state;
-    state.setWarning(loaded.warning);
+    state.addWarning(loaded.warning);
 
-    // Headless runs (tests, the generated client) take no shortcuts and
-    // put no icon in the tray.
-    if (!app.headless()) {
+    if (app.headless()) {
+        // Tests and snapshots take no shortcuts and put no icon in the tray.
+        if (init.environ_map.get("SCREENSHOT_TEST_IMAGE")) |path| {
+            try state.openFile(path);
+            return app.run();
+        }
+    } else {
         state.host.init() catch |err| state.addWarning(message(err));
         if (settings.replaceShortcuts(&state.host, null, state.settings.value.shortcuts)) {
             state.registered = true;
-        } else |err| state.addWarning(service.message(err));
+        } else |err| state.addWarning(message(err));
         state.tray = app.newTray(.{
             .icon = @embedFile("tray.png"),
             .tooltip = "Screenshot",
@@ -562,17 +548,10 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// Reaches the state from `AppOptions`, which are given before it exists.
-pub const Holder = struct {
+const Holder = struct {
     state: ?*State = null,
 
     fn second(h: *Holder, si: myzig.SecondInstance) void {
         if (h.state) |s| s.secondInstance(si);
     }
 };
-
-test {
-    _ = geometry;
-    _ = image;
-    _ = settings;
-    _ = win32;
-}
