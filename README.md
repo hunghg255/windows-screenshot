@@ -37,7 +37,7 @@ myzig dev
 myzig build
 ```
 
-`myzig dev` builds and runs the app, and restarts it when its code changes. `myzig build` creates `build/windows-x86_64/Screenshot/Screenshot.exe` and an unsigned NSIS installer, `Screenshot Setup <version> x86_64.exe`. The version comes from `build.zig.zon`; keep it equal to `package.json`'s.
+`myzig dev` builds and runs the app, and restarts it when its code changes. `myzig build` creates `build/windows-x86_64/Screenshot/Screenshot.exe` and an unsigned NSIS installer, `screenshot-setup-<version>-x86_64.exe`. The version comes from `build.zig.zon`; keep it equal to `package.json`'s.
 
 ## Usage
 

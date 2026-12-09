@@ -63,15 +63,15 @@ jobs:
       - name: Unit tests
         run: pnpm test
       - name: Build application and installer
-        run: myzig build --platform windows --arch x86_64
+        run: myzig build --platform windows --arch x86_64 --optimize safe
       - name: Verify installer and create checksum
         env:
           VERSION: ${{ steps.release.outputs.version }}
           INSTALLER_NAME: ${{ steps.release.outputs.installer }}
         run: |
-          # myzig build names the installer "<Name> Setup <version> <arch>.exe".
+          # myzig build names the installer "<executable>-setup-<version>-<arch>.exe".
           New-Item -ItemType Directory -Force 'release/windows-x64' | Out-Null
-          Copy-Item -LiteralPath "build/windows-x86_64/Screenshot Setup $env:VERSION x86_64.exe" -Destination (Join-Path 'release/windows-x64' $env:INSTALLER_NAME)
+          Copy-Item -LiteralPath "build/windows-x86_64/screenshot-setup-$env:VERSION-x86_64.exe" -Destination (Join-Path 'release/windows-x64' $env:INSTALLER_NAME)
           $installer = Get-Item -LiteralPath (Join-Path 'release/windows-x64' $env:INSTALLER_NAME)
           if ($installer.Length -eq 0) { throw 'Installer is empty' }
           $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
