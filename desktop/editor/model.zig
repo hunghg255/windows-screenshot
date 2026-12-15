@@ -609,6 +609,30 @@ pub fn turnedSize(image: Size, turns: u2) Size {
     return if (turns % 2 == 1) .{ .width = image.height, .height = image.width } else image;
 }
 
+/// The largest output a background grows to: past it, the screenshot
+/// shrinks inside the output instead.
+pub const max_output_side = 16384;
+pub const max_output_pixels = 64_000_000;
+
+/// The output, and where the turned screenshot is in it, `scale` of its
+/// pixels each of the output's.
+pub const OutputLayout = struct { size: Size, x: f64 = 0, y: f64 = 0, scale: f64 = 1 };
+
+/// The screenshot keeps its pixels: a background grows the output around
+/// it, `padding` percent of the output each side, the screenshot at whole
+/// pixels so that it stays sharp. An output past the limits keeps the
+/// screenshot's size and shrinks it instead.
+pub fn outputLayout(image: Size, turns: u2, b: Background) OutputLayout {
+    const d = turnedSize(image, turns);
+    const inset = b.inset();
+    if (inset <= 0) return .{ .size = d };
+    const w = @round(d.width / (1 - inset * 2));
+    const h = @round(d.height / (1 - inset * 2));
+    if (w > max_output_side or h > max_output_side or w * h > max_output_pixels)
+        return .{ .size = d, .x = d.width * inset, .y = d.height * inset, .scale = 1 - inset * 2 };
+    return .{ .size = .{ .width = w, .height = h }, .x = @floor((w - d.width) / 2), .y = @floor((h - d.height) / 2) };
+}
+
 /// A point of the turned screenshot on the image.
 pub fn sourcePoint(p: Point, image: Size, turns: u2) Point {
     return scenePoint(p, turnedSize(image, turns), 0 -% turns);
@@ -798,6 +822,21 @@ test "an image's side sets the other when locked" {
     try near(300, n.position.x);
     try testing.expectError(error.ImageTooSmall, setImageSize(a, .height, 1, false, canvas));
     try testing.expectError(error.ImageOutside, setImageSize(a, .width, 900, false, canvas));
+}
+
+test "a background grows the output around the screenshot's pixels" {
+    const s: Size = .{ .width = 1920, .height = 1080 };
+    try testing.expectEqual(OutputLayout{ .size = s }, outputLayout(s, 0, .{}));
+    const l = outputLayout(s, 1, .{ .kind = .color, .padding = 10 });
+    try testing.expectEqual(@as(f64, 1350), l.size.width);
+    try testing.expectEqual(@as(f64, 2400), l.size.height);
+    try testing.expectEqual(@as(f64, 135), l.x);
+    try testing.expectEqual(@as(f64, 1), l.scale);
+    // Too large to grow: the screenshot shrinks as before.
+    const big = outputLayout(.{ .width = 15000, .height = 2000 }, 0, .{ .kind = .color, .padding = 20 });
+    try testing.expectEqual(@as(f64, 15000), big.size.width);
+    try testing.expectApproxEqAbs(@as(f64, 0.6), big.scale, 1e-9);
+    try testing.expectEqual(@as(f64, 3000), big.x);
 }
 
 test "texts too long or of too many lines" {

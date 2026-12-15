@@ -284,7 +284,7 @@ fn backgroundPanel(e: *Editor, c: *ui.Context) void {
                 changed = true;
             }
         }
-        ui.text(c, "Padding scales the screenshot inside the original output dimensions.", .{ .size = 12, .color = th.muted, .wrap = true });
+        ui.text(c, "Padding grows the image around the screenshot, which keeps its full resolution.", .{ .size = 12, .color = th.muted, .wrap = true });
     }
     if (changed) {
         e.setBackground(b);
@@ -383,10 +383,12 @@ const Map = struct {
 
     fn of(e: *const Editor, area: ui.Rect, k: f32) Map {
         const size = e.size();
-        const d = model.turnedSize(size, e.look.turns);
+        const d = model.outputLayout(size, e.look.turns, e.look.background).size;
         const aw: f64 = area.w;
         const ah: f64 = area.h;
-        const s = @max(0.01, @min(1, (aw - 56) / d.width, (ah - 88) / d.height)) * k;
+        // At most a pixel of the window a pixel of the output: sharp, as
+        // on the screen it came from, however the window's text is scaled.
+        const s = @max(0.01, @min(1, (aw - 56) * k / d.width, (ah - 88) * k / d.height));
         const place: scene.Place = .{ .x = @round((aw * k - d.width * s) / 2), .y = @round((ah * k - d.height * s) / 2), .scale = s };
         return .{ .place = place, .k = k, .area = area, .frame = scene.frameOf(size, place, e.look) };
     }
@@ -663,8 +665,9 @@ fn footer(e: *Editor, c: *ui.Context) void {
     const th = c.theme;
     const bar = ui.div(c).row().wFull().h(footer_height).px(16).gap(16).itemsCenter().justifyBetween().bg(th.surface).clip();
     defer bar.end();
-    const d = model.turnedSize(e.size(), e.look.turns);
-    ui.textf(c, .{ .size = 12, .color = th.muted }, "{d} × {d} px · {s}", .{ d.width, d.height, if (e.look.background.kind == .none) "Original resolution" else "Background applied" });
+    const l = model.outputLayout(e.size(), e.look.turns, e.look.background);
+    const d = l.size;
+    ui.textf(c, .{ .size = 12, .color = th.muted }, "{d} × {d} px · {s}", .{ d.width, d.height, if (e.look.background.kind == .none) "Original resolution" else if (l.scale == 1) "Screenshot at full resolution" else "Screenshot scaled to fit" });
     const hint = if (e.pending_emoji != null)
         "Click the image to place the emoji · Esc to discard"
     else if (e.message.len > 0)
@@ -884,6 +887,21 @@ test "the selected shape resizes by its handles, also turned" {
     const p = m.source(.{ .x = 636 + 90, .y = 260 + 20 });
     try testing.expectApproxEqAbs(@as(f64, 20), p.x, 0.01);
     try testing.expectApproxEqAbs(@as(f64, 10), p.y, 0.01);
+}
+
+test "a screenshot shows a pixel of the window a pixel, on any display" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+    // At 150%, 200 × 100 pixels still take 200 × 100 of the window's pixels.
+    const m: Map = .of(f.e, .{ .x = 272, .y = 56, .w = 828, .h = 608 }, 1.5);
+    try testing.expectEqual(@as(f64, 1), m.place.scale);
+    try testing.expectEqual(@as(f32, 200), m.frame.rect.right - m.frame.rect.left);
+    // A background grows what is shown, and the screenshot stays whole.
+    f.e.setBackground(.{ .kind = .color, .padding = 10 });
+    const b: Map = .of(f.e, .{ .x = 272, .y = 56, .w = 828, .h = 608 }, 1.5);
+    try testing.expectEqual(@as(f32, 250), b.frame.out.right - b.frame.out.left);
+    try testing.expectEqual(@as(f32, 200), b.frame.rect.right - b.frame.rect.left);
 }
 
 test "copy, save, delete and escape by key" {

@@ -58,6 +58,8 @@ myzig build
 - Escape first discards an in-progress stroke, otherwise closes the capture. Copy/Save keep the editor open.
 - Closing Settings leaves the app in the system tray. Right-click the tray icon to capture, open Settings, or Quit.
 
+**Sharpness:** the screenshot is never resampled on export. A background (Color, Gradient, Image) grows the image around it: padding is a percentage of the output on each side, so 1920 × 1080 with 12% padding exports as 2526 × 1421 with the screenshot pixel for pixel at whole-pixel offsets. Only an output past 16384 px a side or 64 megapixels shrinks the screenshot instead (the footer then says "Screenshot scaled to fit"). The editor shows at most one screenshot pixel per screen pixel, so it looks as sharp at 125%, 150% or 200% display scaling as on the screen it came from; it shrinks to fit only when the window is smaller.
+
 Annotations remain in original image pixels regardless of zoom. Blur uses a blurred original and a union of stroke masks; colored annotations are always above blur. Preview and PNG export share one renderer, while selection decoration is preview-only.
 
 ## Structure and privacy
