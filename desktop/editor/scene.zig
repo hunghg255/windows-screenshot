@@ -131,7 +131,7 @@ pub const Scene = struct {
 
     /// The image to copy or save, at the capture's resolution.
     pub fn output(s: *Scene, look: Look, list: []const Annotation) !image.Image {
-        const d = model.turnedSize(s.size(), look.turns);
+        const d = model.outputLayout(s.size(), look.turns, look.background).size;
         var sf: Surface = .{ .cv = try .init(s.g, @intFromFloat(d.width), @intFromFloat(d.height)) };
         defer sf.deinit(s.gpa);
         sf.cv.begin();
@@ -426,10 +426,10 @@ const Frame = struct {
 
 pub fn frameOf(size: model.Size, place: Place, look: Look) Frame {
     const d = model.turnedSize(size, look.turns);
-    const inset = look.background.inset();
-    const k = place.scale * (1 - inset * 2);
-    const x: f32 = @floatCast(place.x + d.width * place.scale * inset);
-    const y: f32 = @floatCast(place.y + d.height * place.scale * inset);
+    const l = model.outputLayout(size, look.turns, look.background);
+    const k = place.scale * l.scale;
+    const x: f32 = @floatCast(place.x + l.x * place.scale);
+    const y: f32 = @floatCast(place.y + l.y * place.scale);
     const w: f32 = @floatCast(d.width * k);
     const h: f32 = @floatCast(d.height * k);
     const e: f32 = @floatCast(k);
@@ -445,8 +445,8 @@ pub fn frameOf(size: model.Size, place: Place, look: Look) Frame {
         .out = .{
             .left = @floatCast(place.x),
             .top = @floatCast(place.y),
-            .right = @floatCast(place.x + d.width * place.scale),
-            .bottom = @floatCast(place.y + d.height * place.scale),
+            .right = @floatCast(place.x + l.size.width * place.scale),
+            .bottom = @floatCast(place.y + l.size.height * place.scale),
         },
         .rect = .{ .left = x, .top = y, .right = x + w, .bottom = y + h },
         .radius = if (look.background.kind == .none) 0 else @min(@as(f32, @floatCast(look.background.radius * place.scale)), w / 2, h / 2),
@@ -546,19 +546,23 @@ test "a turned screenshot swaps its sides and turns its annotations" {
     try testing.expectEqual([3]u8{ 255, 255, 255 }, pixelAt(out, 10, 70));
 }
 
-test "a background keeps the output's size and insets the screenshot" {
+test "a background grows the output and keeps the screenshot's pixels" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     var out = try f.scene.output(.{ .background = .{ .kind = .color, .color = 0x0000ff, .padding = 10, .radius = 0 } }, &.{});
     defer out.deinit(testing.allocator);
-    try testing.expectEqual(@as(u32, 80), out.width);
+    // 80 × 60 inside 100 × 75, at (10, 7), pixel for pixel.
+    try testing.expectEqual(@as(u32, 100), out.width);
+    try testing.expectEqual(@as(u32, 75), out.height);
     try testing.expectEqual([3]u8{ 255, 0, 0 }, pixelAt(out, 2, 2));
-    try testing.expectEqual([3]u8{ 0, 0, 0 }, pixelAt(out, 12, 30));
-    try testing.expectEqual([3]u8{ 255, 255, 255 }, pixelAt(out, 68, 30));
+    try testing.expectEqual([3]u8{ 255, 0, 0 }, pixelAt(out, 95, 70));
+    const o = f.scene.original;
+    for (0..o.height) |y| try testing.expectEqualSlices(u8, o.bgra[y * o.width * 4 ..][0 .. o.width * 4], out.bgra[((y + 7) * out.width + 10) * 4 ..][0 .. o.width * 4]);
     var g = try f.scene.output(.{ .background = .{ .kind = .gradient, .color = 0x000000, .end_color = 0xffffff, .padding = 20, .radius = 100 } }, &.{});
     defer g.deinit(testing.allocator);
-    try testing.expect(pixelAt(g, 1, 1)[0] < 30 and pixelAt(g, 78, 58)[0] > 225);
+    try testing.expectEqual(@as(u32, 133), g.width);
+    try testing.expect(pixelAt(g, 1, 1)[0] < 30 and pixelAt(g, 131, 98)[0] > 225);
 }
 
 test "images, emoji, text and shapes are drawn" {
