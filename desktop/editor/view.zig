@@ -19,7 +19,7 @@ const footer_height = 36;
 const around: u24 = 0x737373;
 
 /// What the pointer looks like on the screenshot.
-pub const Cursor = enum { none, arrow, cross, move, hand, ns, we, nwse, nesw };
+pub const Cursor = enum { none, arrow, cross, move, hand, ns, we, nwse, nesw, text };
 
 const ToolInfo = struct { tool: Tool, icon: []const u8, label: []const u8, key: u8 };
 const tools = [_]ToolInfo{
@@ -44,7 +44,7 @@ pub fn view(e: *Editor, c: *ui.Context) void {
     {
         const body = ui.div(c).row().wFull().h(@max(0, c.size.h - bar - footer_height));
         defer body.end();
-        backgroundPanel(e, c);
+        if (e.reading) textPanel(e, c) else backgroundPanel(e, c);
         canvas(e, c, .{ .x = panel_width, .y = bar, .w = @max(1, c.size.w - panel_width), .h = @max(1, c.size.h - bar - footer_height) }, wells);
     }
     footer(e, c);
@@ -66,7 +66,9 @@ fn keys(e: *Editor, c: *ui.Context, wells: bool) void {
     }
     if (e.editing != null and c.shortcut(.{ .key = ui.Shortcut.enter, .cmd = true })) e.composeDone();
     if (e.blocked() or c.text_had_keys) return;
-    if (c.shortcut(.{ .key = 'c', .cmd = true })) return e.ask(.copy);
+    if (c.shortcut(.{ .key = 't', .cmd = true })) return e.toggleText();
+    if (e.reading and c.shortcut(.{ .key = 'a', .cmd = true })) return e.selectAllText();
+    if (c.shortcut(.{ .key = 'c', .cmd = true })) return if (e.textSelected()) e.copyText(false) else e.ask(.copy);
     if (c.shortcut(.{ .key = 's', .cmd = true })) return e.ask(.save);
     if (c.shortcut(.{ .key = 'r', .cmd = true })) return e.rotateScreenshot();
     if (c.shortcut(.{ .key = 'o', .cmd = true })) return e.ask(.insert);
@@ -100,6 +102,8 @@ fn toolbar(e: *Editor, c: *ui.Context, height: f32) void {
         const line = ui.div(c).row().wFull().px(12).gap(4).itemsCenter();
         defer line.end();
         for (tools) |t| toolButton(e, c, t);
+        widgets.separator(c);
+        if (widgets.iconButton(c, "scan-text", "Detect text (OCR) to select and copy (Ctrl+T)", .{ .active = e.reading, .disabled = e.busy or e.editing != null or e.picker })) e.toggleText();
         if (one) {
             properties(e, c);
             objectButtons(e, c);
@@ -117,7 +121,7 @@ fn toolbar(e: *Editor, c: *ui.Context, height: f32) void {
 
 fn toolButton(e: *Editor, c: *ui.Context, t: ToolInfo) void {
     const tip = c.print("{s} ({c})", .{ t.label, std.ascii.toUpper(t.key) });
-    if (widgets.iconButton(c, t.icon, tip, .{ .active = e.tool == t.tool, .disabled = e.busy or e.editing != null or e.picker })) e.chooseTool(t.tool);
+    if (widgets.iconButton(c, t.icon, tip, .{ .active = e.tool == t.tool and !e.reading, .disabled = e.busy or e.editing != null or e.picker })) e.chooseTool(t.tool);
 }
 
 fn properties(e: *Editor, c: *ui.Context) void {
@@ -286,6 +290,31 @@ fn backgroundPanel(e: *Editor, c: *ui.Context) void {
     }
 }
 
+// The text found.
+
+fn textPanel(e: *Editor, c: *ui.Context) void {
+    const th = c.theme;
+    ui.key(c, "text");
+    const panel = ui.div(c).column().w(panel_width).hFull().p(16).gap(12).bg(th.background);
+    defer panel.end();
+    {
+        const line = ui.div(c).row().wFull().itemsCenter().justifyBetween();
+        defer line.end();
+        ui.text(c, "Detected text", .{ .size = 14, .weight = .semibold });
+        if (widgets.iconButton(c, "x", "Hide text (Esc)", .{})) return e.stopReading();
+    }
+    const t = &e.text.?;
+    if (t.empty()) {
+        ui.text(c, "Windows found no text in this screenshot.", .{ .size = 12, .color = th.muted, .wrap = true });
+        return;
+    }
+    ui.text(c, "Drag over the text on the screenshot, or select it here.", .{ .size = 12, .color = th.muted, .wrap = true });
+    _ = ui.textArea(c, &e.found, .{ .width = .fill, .height = .{ .px = @max(120, c.size.h - toolbarHeight(c) - footer_height - 200) }, .size = 13, .read_only = true });
+    if (ui.button(c, "Copy selection", .{ .icon = "copy", .variant = .primary, .size = 13, .width = .fill, .disabled = t.selection == null or e.busy }).clicked) e.copyText(false);
+    if (ui.button(c, "Copy all text", .{ .icon = "copy", .size = 13, .width = .fill, .disabled = e.busy }).clicked) e.copyText(true);
+    ui.text(c, "Read on this device by Windows. Nothing is uploaded.", .{ .size = 12, .color = th.muted, .wrap = true });
+}
+
 fn label(c: *ui.Context, str: []const u8) void {
     ui.text(c, str, .{ .size = 12, .color = c.theme.muted });
 }
@@ -372,7 +401,31 @@ fn canvas(e: *Editor, c: *ui.Context, area: ui.Rect, wells: bool) void {
 
 fn render(e: *Editor, c: *ui.Context, gpa: std.mem.Allocator, m: Map, w: u32, h: u32) ![]u8 {
     const list = try e.visible(c.alloc());
-    return e.scene.show(gpa, w, h, .hex(around), m.place, e.look, list, selection(e, m), m.k);
+    return e.scene.show(gpa, w, h, .hex(around), m.place, e.look, list, if (e.reading) null else selection(e, m), try highlights(e, c.alloc(), m), m.k);
+}
+
+/// The words found, on the canvas, while they show.
+fn highlights(e: *const Editor, arena: std.mem.Allocator, m: Map) ![]const scene.Highlight {
+    if (!e.reading) return &.{};
+    const t = &(e.text orelse return &.{});
+    const out = try arena.alloc(scene.Highlight, t.words.len);
+    const x = m.frame.matrix;
+    for (t.words, out, 0..) |w, *h, i| {
+        const a = canvasPoint(x, w.left, w.top);
+        const b = canvasPoint(x, w.right, w.bottom);
+        h.* = .{
+            .rect = .{ .left = @min(a.x, b.x), .top = @min(a.y, b.y), .right = @max(a.x, b.x), .bottom = @max(a.y, b.y) },
+            .on = if (t.selection) |r| r.has(i) else false,
+        };
+    }
+    return out;
+}
+
+/// A point of the capture on the canvas.
+fn canvasPoint(t: anytype, px: f64, py: f64) d2d.Point {
+    const x: f32 = @floatCast(px);
+    const y: f32 = @floatCast(py);
+    return .{ .x = x * t.a + y * t.c + t.dx, .y = x * t.b + y * t.d + t.dy };
 }
 
 /// What surrounds the selected annotation.
@@ -420,6 +473,7 @@ fn gripAt(e: *const Editor, m: Map, mouse: ui.Point) ?editor_mod.Grip {
 fn pointer(e: *Editor, c: *ui.Context, m: Map, over: bool) void {
     const mouse = c.input.mouse;
     const p = m.source(mouse);
+    if (e.reading) return selectText(e, c, m, over);
     if (e.drag != null) {
         if (c.input.down or c.input.released) e.dragTo(p, mouse, c.input.shift);
         if (!c.input.down) {
@@ -460,6 +514,31 @@ fn pointer(e: *Editor, c: *ui.Context, m: Map, over: bool) void {
     e.grab(a, .move, p, mouse);
 }
 
+/// The pointer over the text found: a press on a word starts a selection,
+/// a drag extends it, a double press takes the line.
+fn selectText(e: *Editor, c: *ui.Context, m: Map, over: bool) void {
+    const t = &(e.text orelse return);
+    const p = m.source(c.input.mouse);
+    if (e.selecting) {
+        if (t.closest(p)) |i| if (t.selection) |r| e.selectWords(.{ .anchor = r.anchor, .focus = i });
+        if (!c.input.down) e.selecting = false;
+        c.changed = true;
+        return;
+    }
+    if (!over or !c.input.pressed or e.blocked()) return;
+    c.changed = true;
+    const i = (if (m.onFrame(c.input.mouse)) t.wordAt(p, slack(m)) else null) orelse return e.selectWords(null);
+    if (c.input.click_count >= 3) return e.selectAllText();
+    if (c.input.click_count == 2) return e.selectWords(t.lineOf(i));
+    e.selectWords(.{ .anchor = i, .focus = i });
+    e.selecting = true;
+}
+
+/// How near a word, in pixels of the capture, a press takes it.
+fn slack(m: Map) f64 {
+    return 4 * m.k / m.frame.scale;
+}
+
 fn areaOf(a: model.Annotation) f64 {
     const b = model.frameBounds(a);
     return b.width() * b.height();
@@ -470,6 +549,11 @@ fn hit(e: *const Editor, m: Map, p: Point) ?model.Annotation {
 }
 
 fn cursorAt(e: *const Editor, m: Map, mouse: ui.Point) Cursor {
+    if (e.reading) {
+        if (e.selecting) return .text;
+        const t = &(e.text orelse return .arrow);
+        return if (m.onFrame(mouse) and t.wordAt(m.source(mouse), slack(m)) != null) .text else .arrow;
+    }
     const grip = if (e.drag) |d| d.grip else if (e.blocked()) return .arrow else blk: {
         if (e.tool != .select) return if (m.onFrame(mouse)) .cross else .arrow;
         break :blk gripAt(e, m, mouse) orelse return if (m.onFrame(mouse) and hit(e, m, m.source(mouse)) != null) .move else .arrow;
@@ -502,6 +586,8 @@ fn footer(e: *Editor, c: *ui.Context) void {
         "Click the image to place the emoji · Esc to discard"
     else if (e.message.len > 0)
         e.message
+    else if (e.reading)
+        "Drag over text to select · Double-click: line · Ctrl+A: all · Ctrl+C: copy text · Esc: back"
     else
         "Ctrl+C: copy · Ctrl+S: save · Ctrl+R: rotate · Ctrl+O: insert image · Hover a tool for its key · Delete: remove · Esc: cancel";
     const success = e.success and e.pending_emoji == null;
@@ -617,7 +703,7 @@ fn picker(e: *Editor, c: *ui.Context, top: f32) void {
 
 // Icons.
 
-const icon_names = [_][]const u8{ "x", "lock", "lock-open", "rotate-cw", "rotate-ccw", "image-plus", "trash-2", "copy", "download", "monitor", "scan", "keyboard", "shield-check" };
+const icon_names = [_][]const u8{ "scan-text", "x", "lock", "lock-open", "rotate-cw", "rotate-ccw", "image-plus", "trash-2", "copy", "download", "monitor", "scan", "keyboard", "shield-check" };
 
 /// Lucide's icons, by name (`ui.app_icons`).
 pub fn icons(name: []const u8) ?[]const u8 {
@@ -752,4 +838,53 @@ test "an emoji is picked and placed; a background is chosen" {
     try testing.expect(f.e.look.background.kind == .gradient);
     f.t.frame();
     try testing.expect(f.t.hasText("Presets"));
+}
+
+test "found text is selected by dragging over it, and hidden by Escape" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+    var layer: @import("text_layer.zig").TextLayer = .{ .arena = .init(testing.allocator) };
+    layer.words = try layer.arena.allocator().dupe(@import("text_layer.zig").Word, &.{
+        .{ .text = "Xin", .left = 10, .top = 10, .right = 40, .bottom = 30, .line = 0 },
+        .{ .text = "chào", .left = 50, .top = 10, .right = 90, .bottom = 30, .line = 0 },
+        .{ .text = "bạn", .left = 10, .top = 50, .right = 40, .bottom = 70, .line = 1 },
+    });
+    f.e.text = layer;
+    f.e.found.reset("Xin chào\nbạn");
+    f.e.toggleText();
+    try testing.expect(f.e.reading);
+    f.t.frame();
+    try testing.expect(f.t.hasText("Detected text"));
+    // From "chào" down to "bạn": nothing is drawn.
+    f.t.drag(left + 60, upper + 20, left + 20, upper + 60);
+    try testing.expectEqual(@as(usize, 0), f.e.list.items.len);
+    const r = f.e.text.?.selection.?;
+    try testing.expectEqual(@as(usize, 1), r.first());
+    try testing.expectEqual(@as(usize, 2), r.last());
+    try testing.expect(f.e.textSelected());
+    // A double press takes the line.
+    f.t.doubleClick(left + 20, upper + 20);
+    try testing.expectEqual(@as(usize, 1), f.e.text.?.selection.?.last());
+    try testing.expect(f.t.shortcut(.{ .key = 'a', .cmd = true }));
+    try testing.expectEqual(@as(usize, 2), f.e.text.?.selection.?.last());
+    // Escape drops the selection, then the text, then nothing else.
+    try testing.expect(f.t.shortcut(.{ .key = ui.Shortcut.escape }));
+    try testing.expect(f.e.reading and f.e.text.?.selection == null);
+    try testing.expect(f.t.shortcut(.{ .key = ui.Shortcut.escape }));
+    try testing.expect(!f.e.reading and f.host.last == null);
+    // Shown again, without detecting it again; a tool hides it.
+    try testing.expect(f.t.shortcut(.{ .key = 't', .cmd = true }));
+    try testing.expect(f.e.reading and f.host.last == null);
+    f.t.keyEdge('r', true);
+    try testing.expect(!f.e.reading and f.e.tool == .rectangle);
+}
+
+test "text is detected once, when first asked" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+    f.e.toggleText();
+    try testing.expectEqual(editor_mod.Request.detect_text, f.host.last.?);
+    try testing.expect(f.e.busy and !f.e.reading);
 }

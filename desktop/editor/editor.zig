@@ -9,6 +9,8 @@ const model = @import("model.zig");
 const scene_mod = @import("scene.zig");
 const assets_mod = @import("assets.zig");
 const emojis = @import("emojis.zig");
+const ocr = @import("../ocr.zig");
+const text_layer = @import("text_layer.zig");
 const ui = myzig.ui;
 
 const Annotation = model.Annotation;
@@ -17,7 +19,7 @@ pub const Tool = model.Tool;
 
 /// What the app does for the editor, once the frame asking for it ended:
 /// windows close and dialogs open from there.
-pub const Request = enum { cancel, copy, save, insert, insert_background };
+pub const Request = enum { cancel, copy, save, insert, insert_background, detect_text };
 
 pub const Host = struct {
     ctx: *anyopaque,
@@ -73,9 +75,20 @@ pub const Editor = struct {
     /// A file dialog is open, or an image is being written.
     busy: bool = false,
     message: []const u8 = "",
+    message_buf: [96]u8 = undefined,
     success: bool = false,
     /// Changes whenever what is drawn does.
     revision: u64 = 1,
+
+    /// The text Windows found on the capture, once asked.
+    text: ?text_layer.TextLayer = null,
+    /// The text shows over the capture, to select and copy.
+    reading: bool = false,
+    /// A drag is selecting words.
+    selecting: bool = false,
+    detecting: ?*ocr.Job = null,
+    /// All the text found, to select in the panel.
+    found: ui.TextArea,
 
     // The view's own.
     cursor: @import("view.zig").Cursor = .none,
@@ -100,12 +113,16 @@ pub const Editor = struct {
             .scene = undefined,
             .host = host,
             .composer = .init(gpa, ""),
+            .found = .init(gpa, ""),
         };
         e.scene = .{ .gpa = gpa, .g = &e.g, .assets = &e.assets, .original = .{ .width = original.width, .height = original.height, .bgra = original.bgra } };
         return e;
     }
 
     pub fn destroy(e: *Editor) void {
+        if (e.detecting) |j| j.abandon(e.gpa);
+        if (e.text) |*t| t.deinit();
+        e.found.deinit();
         e.freeEmoji();
         e.scene.deinit();
         e.assets.deinit();
@@ -193,6 +210,7 @@ pub const Editor = struct {
     /// A tool chosen from the toolbar or by its key.
     pub fn chooseTool(e: *Editor, tool: Tool) void {
         e.pending_emoji = null;
+        e.stopReading();
         e.setTool(tool);
         if (tool == .emoji) e.openPicker();
     }
@@ -486,6 +504,15 @@ pub const Editor = struct {
     pub fn escape(e: *Editor) void {
         if (e.drag != null) return e.dragEnd(false);
         if (e.busy) return;
+        if (e.reading) {
+            const t = &e.text.?;
+            if (t.selection != null) {
+                t.selection = null;
+                e.selecting = false;
+                return e.touch();
+            }
+            return e.stopReading();
+        }
         if (e.editing != null) return e.composeCancel();
         if (e.picker or e.pending_emoji != null) return e.closePicker();
         if (e.draft != null) {
@@ -518,6 +545,95 @@ pub const Editor = struct {
         e.say("Image inserted. Drag handles to resize or rotate.");
     }
 
+    // The text on the capture.
+
+    /// Shows the text on the capture, finding it first; or hides it.
+    pub fn toggleText(e: *Editor) void {
+        if (e.blocked()) return;
+        if (e.reading) return e.stopReading();
+        if (e.text == null) return e.ask(.detect_text);
+        e.startReading();
+    }
+
+    fn startReading(e: *Editor) void {
+        e.pending_emoji = null;
+        e.reading = true;
+        e.selected = 0;
+        const t = &e.text.?;
+        if (t.empty()) e.say("No text found in this screenshot.") else e.say("");
+        e.touch();
+    }
+
+    pub fn stopReading(e: *Editor) void {
+        if (!e.reading) return;
+        e.reading = false;
+        e.selecting = false;
+        if (e.text) |*t| t.selection = null;
+        e.say("");
+        e.touch();
+    }
+
+    /// Starts finding the text of the capture, on a thread (`.detect_text`).
+    pub fn detectText(e: *Editor) !void {
+        if (e.detecting != null) return;
+        const o = e.scene.original;
+        e.detecting = try ocr.Job.start(e.gpa, o.width, o.height, o.bgra);
+        e.say("Detecting text...");
+    }
+
+    /// Whether the text is still being found; once found, it shows.
+    pub fn detectingText(e: *Editor) bool {
+        const j = e.detecting orelse return false;
+        if (!j.finished()) return true;
+        e.detecting = null;
+        e.busy = false;
+        const layer = j.take(e.gpa) catch |err| {
+            e.say(message(err));
+            return false;
+        };
+        e.text = layer;
+        const all = e.text.?.all(e.gpa) catch null;
+        defer if (all) |x| e.gpa.free(x);
+        e.found.reset(all orelse "");
+        e.startReading();
+        if (!layer.empty()) e.saySuccess(e.foundMessage());
+        return false;
+    }
+
+    fn foundMessage(e: *Editor) []const u8 {
+        const n = e.text.?.lineCount();
+        return std.fmt.bufPrint(&e.message_buf, "Found {d} line{s} of text. Drag over it to select · Ctrl+C: copy", .{ n, if (n == 1) "" else "s" }) catch "Text found.";
+    }
+
+    /// Selects words `r` of the text, or none.
+    pub fn selectWords(e: *Editor, r: ?text_layer.Range) void {
+        const t = if (e.text) |*x| x else return;
+        if (std.meta.eql(t.selection, r)) return;
+        t.selection = r;
+        e.touch();
+    }
+
+    pub fn selectAllText(e: *Editor) void {
+        const t = if (e.text) |*x| x else return;
+        t.selectAll();
+        e.touch();
+    }
+
+    /// Whether words are selected.
+    pub fn textSelected(e: *const Editor) bool {
+        return e.reading and e.text != null and e.text.?.selection != null;
+    }
+
+    /// Puts the selected words, or all of them, on the clipboard.
+    pub fn copyText(e: *Editor, everything: bool) void {
+        const t = if (e.text) |*x| x else return;
+        const str = (if (everything) t.all(e.gpa) else t.selected(e.gpa)) catch return e.say("Not enough memory.");
+        const s = str orelse return e.say("Select some text first.");
+        defer e.gpa.free(s);
+        myzig.clipboard.writeText(s);
+        e.saySuccess("Text copied to clipboard.");
+    }
+
     /// The finished image.
     pub fn output(e: *Editor) !image.Image {
         return e.scene.output(e.look, e.list.items);
@@ -538,6 +654,11 @@ pub fn message(err: anyerror) []const u8 {
         error.OutOfMemory => "Not enough memory.",
         error.ClipboardUnavailable => "Could not copy the image to the clipboard.",
         error.SaveFailed => "Could not save the image.",
+        error.TextDetectionUnavailable => "Text detection needs Windows 10 or later.",
+        error.NoTextLanguage => "Windows has no text recognition for your languages. Add a language with its OCR feature in Settings > Time & language.",
+        error.ImageTooLargeForText => "The screenshot is too large to detect text (10000 px per side at most).",
+        error.TextDetectionFailed => "Could not detect text.",
+        error.Cancelled => "Text detection was cancelled.",
         else => "Operation failed. Please try again.",
     };
 }

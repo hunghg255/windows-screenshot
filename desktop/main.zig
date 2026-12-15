@@ -234,6 +234,7 @@ pub const State = struct {
             .save => .save,
             .insert => .insert,
             .insert_background => .insert_background,
+            .detect_text => .detect_text,
         });
     }
 
@@ -284,7 +285,7 @@ pub const State = struct {
 
     // Timers.
 
-    const Step = enum { begin_full, begin_region, apply_shortcuts, clear, copy_full, copy_region, crop, copy, save, insert, insert_background };
+    const Step = enum { begin_full, begin_region, apply_shortcuts, clear, copy_full, copy_region, crop, copy, save, insert, insert_background, detect_text, detect_poll };
 
     const Later = struct {
         state: *State,
@@ -316,6 +317,16 @@ pub const State = struct {
                         s.clearCapture();
                         report(err);
                     };
+                },
+                .detect_text, .detect_poll => {
+                    const e = s.editor orelse return;
+                    if (step == .detect_text) e.detectText() catch |err| {
+                        e.say(message(err));
+                        e.busy = false;
+                    };
+                    // Windows reads the text on a thread: see whether it is done.
+                    if (e.detectingText()) s.later(40, .detect_poll);
+                    if (s.editor_window) |w| w.redraw();
                 },
                 else => {
                     const e = s.editor orelse return;
@@ -368,6 +379,7 @@ pub const State = struct {
                 .ns => 32645,
                 .move => 32646,
                 .hand => 32649,
+                .text => 32513,
             });
             return 1;
         }
