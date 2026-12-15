@@ -295,7 +295,7 @@ fn backgroundPanel(e: *Editor, c: *ui.Context) void {
 fn textPanel(e: *Editor, c: *ui.Context) void {
     const th = c.theme;
     ui.key(c, "text");
-    const panel = ui.div(c).column().w(panel_width).hFull().p(16).gap(12).bg(th.background);
+    const panel = ui.div(c).column().w(panel_width).hFull().p(16).gap(12).bg(th.background).scrollY();
     defer panel.end();
     {
         const line = ui.div(c).row().wFull().itemsCenter().justifyBetween();
@@ -309,7 +309,7 @@ fn textPanel(e: *Editor, c: *ui.Context) void {
         return;
     }
     ui.text(c, "Drag over the text on the screenshot, or select it here.", .{ .size = 12, .color = th.muted, .wrap = true });
-    _ = ui.textArea(c, &e.found, .{ .width = .fill, .height = .{ .px = @max(120, c.size.h - toolbarHeight(c) - footer_height - 200) }, .size = 13, .read_only = true });
+    _ = ui.textArea(c, &e.found, .{ .width = .fill, .height = .{ .px = @max(120, c.size.h - toolbarHeight(c) - footer_height - 300) }, .size = 13, .read_only = true });
     if (ui.button(c, "Copy selection", .{ .icon = "copy", .variant = .primary, .size = 13, .width = .fill, .disabled = t.selection == null or e.busy }).clicked) e.copyText(false);
     if (ui.button(c, "Copy all text", .{ .icon = "copy", .size = 13, .width = .fill, .disabled = e.busy }).clicked) e.copyText(true);
     ui.text(c, "Read on this device by Windows. Nothing is uploaded.", .{ .size = 12, .color = th.muted, .wrap = true });
