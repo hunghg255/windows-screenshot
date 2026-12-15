@@ -31,8 +31,9 @@ pub const Selection = struct {
     degrees: u32,
 };
 
-/// A word Windows found (`ocr.zig`), on the canvas: `on` when selected.
-pub const Highlight = struct { rect: d2d.Rect, on: bool };
+/// The text Windows found (`ocr.zig`), on the canvas: the screenshot dims
+/// but for `words`, and `selected` is filled as selected text is.
+pub const TextMarks = struct { words: []const d2d.Rect, selected: []const d2d.Rect };
 
 /// The handle that turns a selection is this far above it.
 pub const turn_handle = 30;
@@ -90,7 +91,7 @@ pub const Scene = struct {
 
     /// What the editor shows, `w` × `h` pixels, `ui_scale` of them a point.
     /// Caller frees it.
-    pub fn show(s: *Scene, gpa: std.mem.Allocator, w: u32, h: u32, around: d2d.Color, place: Place, look: Look, list: []const Annotation, selection: ?Selection, highlights: []const Highlight, ui_scale: f32) ![]u8 {
+    pub fn show(s: *Scene, gpa: std.mem.Allocator, w: u32, h: u32, around: d2d.Color, place: Place, look: Look, list: []const Annotation, selection: ?Selection, text: ?TextMarks, ui_scale: f32) ![]u8 {
         if (s.preview) |*p| if (p.cv.width != w or p.cv.height != h) {
             p.deinit(s.gpa);
             s.preview = null;
@@ -115,10 +116,12 @@ pub const Scene = struct {
         }
         cv.begin();
         cv.image(sf.base.?, .{ .left = 0, .top = 0, .right = @floatFromInt(w), .bottom = @floatFromInt(h) }, false);
+        const lit: anyerror!void = if (text) |t| lightWords(cv, sf.base.?, frameOf(s.size(), place, look), t.words) else {};
         const drawn = s.drawAll(sf, place, look, list);
-        const marked = drawHighlights(cv, highlights, ui_scale);
+        const marked: anyerror!void = if (text) |t| fillSelected(cv, t.selected, ui_scale) else {};
         const selected: anyerror!void = if (selection) |x| s.drawSelection(cv, x, ui_scale) else {};
         try cv.end();
+        try lit;
         try drawn;
         try marked;
         try selected;
@@ -321,20 +324,24 @@ pub const Scene = struct {
 
     // The selection.
 
-    /// The words found: a faint box each, the selected ones filled.
-    fn drawHighlights(cv: d2d.Canvas, list: []const Highlight, k: f32) !void {
-        if (list.len == 0) return;
-        const faint = try cv.solid(.{ .r = 1, .g = 1, .b = 1, .a = 0.16 });
-        defer com.release(faint);
-        const edge = try cv.solid(.{ .r = 0.15, .g = 0.39, .b = 0.92, .a = 0.55 });
-        defer com.release(edge);
-        const on = try cv.solid(.{ .r = 0.15, .g = 0.39, .b = 0.92, .a = 0.38 });
-        defer com.release(on);
-        for (list) |h| {
-            const r: d2d.Rect = .{ .left = h.rect.left - k, .top = h.rect.top - k, .right = h.rect.right + k, .bottom = h.rect.bottom + k };
-            cv.fillRect(r, if (h.on) on else faint);
-            if (!h.on) cv.strokeRect(r, edge, k, .round);
+    /// Dims the screenshot, then shows the words as they are: the text
+    /// stands out, as what can be selected.
+    fn lightWords(cv: d2d.Canvas, base: com.Object, f: Frame, words: []const d2d.Rect) !void {
+        const dim = try cv.solid(.{ .r = 0, .g = 0, .b = 0, .a = 0.3 });
+        defer com.release(dim);
+        cv.fillRound(f.rect, f.radius, dim);
+        for (words) |r| {
+            const part: d2d.Rect = .{ .left = @max(r.left, f.rect.left), .top = @max(r.top, f.rect.top), .right = @min(r.right, f.rect.right), .bottom = @min(r.bottom, f.rect.bottom) };
+            if (part.right > part.left and part.bottom > part.top) cv.imagePart(base, part);
         }
+    }
+
+    /// The selected text, as a text field shows its selection.
+    fn fillSelected(cv: d2d.Canvas, bands: []const d2d.Rect, k: f32) !void {
+        if (bands.len == 0) return;
+        const on = try cv.solid(.{ .r = 0.23, .g = 0.51, .b = 0.96, .a = 0.36 });
+        defer com.release(on);
+        for (bands) |r| cv.fillRound(r, 3 * k, on);
     }
 
     fn drawSelection(s: *const Scene, cv: d2d.Canvas, x: Selection, k: f32) anyerror!void {
@@ -594,7 +601,7 @@ test "what the editor shows is the output, scaled in place" {
     const line: Annotation = .{ .id = 1, .kind = .line, .color = 0xff0000, .width = 8, .start = .{ .x = 10, .y = 30 }, .end = .{ .x = 70, .y = 30 } };
     const sel: Selection = .{ .center = .{ .x = 60, .y = 50 }, .half_w = 20, .half_h = 12, .angle = 0, .rotatable = true, .degrees = 0 };
     for ([_]?Selection{ null, sel }) |s| {
-        const out = try f.scene.show(gpa, 120, 100, .hex(0x737373), .{ .x = 40, .y = 35, .scale = 0.5 }, .{}, &.{line}, s, &.{}, 1);
+        const out = try f.scene.show(gpa, 120, 100, .hex(0x737373), .{ .x = 40, .y = 35, .scale = 0.5 }, .{}, &.{line}, s, null, 1);
         defer gpa.free(out);
         const img: image.Image = .{ .width = 120, .height = 100, .bgra = out };
         try testing.expectEqual([3]u8{ 0x73, 0x73, 0x73 }, pixelAt(img, 5, 5));

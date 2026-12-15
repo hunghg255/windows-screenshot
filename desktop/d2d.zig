@@ -364,6 +364,11 @@ pub const Canvas = struct {
         com.callAs(void, cv.rt, 26, .{ bitmap, &to, @as(f32, 1), @as(u32, @intFromBool(smooth)), all });
     }
 
+    /// Part `r` of `bitmap`, drawn where it is: a bitmap as large as the canvas.
+    pub fn imagePart(cv: Canvas, bitmap: Object, r: Rect) void {
+        com.callAs(void, cv.rt, 26, .{ bitmap, &r, @as(f32, 1), @as(u32, 0), &r });
+    }
+
     pub fn fillRect(cv: Canvas, r: Rect, brush: Object) void {
         com.callAs(void, cv.rt, 17, .{ &r, brush });
     }

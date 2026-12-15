@@ -46,9 +46,42 @@ pub const TextLayer = struct {
     arena: std.heap.ArenaAllocator,
     words: []const Word = &.{},
     selection: ?Range = null,
+    /// Where each word starts in `all` (`index`).
+    starts: []const usize = &.{},
 
     pub fn deinit(t: *TextLayer) void {
         t.arena.deinit();
+    }
+
+    /// Finds where each word is in the whole text, once the words are in.
+    pub fn index(t: *TextLayer) !void {
+        const starts = try t.arena.allocator().alloc(usize, t.words.len);
+        var at: usize = 0;
+        for (t.words, starts) |w, *s| {
+            s.* = at;
+            at += w.text.len + 1;
+        }
+        t.starts = starts;
+    }
+
+    /// The bytes of the whole text words `r` are.
+    pub fn bytes(t: *const TextLayer, r: Range) [2]usize {
+        const last = r.last();
+        return .{ t.starts[r.first()], t.starts[last] + t.words[last].text.len };
+    }
+
+    /// The words bytes `lo..hi` of the whole text touch, or null for none.
+    pub fn wordsIn(t: *const TextLayer, lo: usize, hi: usize) ?Range {
+        if (hi <= lo) return null;
+        var first: ?usize = null;
+        var last: usize = 0;
+        for (t.words, t.starts, 0..) |w, s, i| {
+            if (s >= hi) break;
+            if (s + w.text.len <= lo) continue;
+            if (first == null) first = i;
+            last = i;
+        }
+        return .{ .anchor = first orelse return null, .focus = last };
     }
 
     pub fn empty(t: *const TextLayer) bool {
@@ -163,6 +196,19 @@ test "words are found under the pointer, and nearby when dragging" {
     // Below everything: the nearest word.
     try testing.expectEqual(@as(?usize, 2), t.closest(.{ .x = 0, .y = 200 }));
     try testing.expectEqual(@as(usize, 2), t.lineCount());
+}
+
+test "words map to the bytes of the whole text, and back" {
+    var t = try sample();
+    defer t.deinit();
+    try t.index();
+    // "Xin chào\nbạn nhé": "chào" is bytes 4..9, "bạn" 10..15.
+    try testing.expectEqual([2]usize{ 4, 15 }, t.bytes(.{ .anchor = 2, .focus = 1 }));
+    const r = t.wordsIn(5, 11).?;
+    try testing.expectEqual(@as(usize, 1), r.first());
+    try testing.expectEqual(@as(usize, 2), r.last());
+    try testing.expect(t.wordsIn(3, 4) == null);
+    try testing.expect(t.wordsIn(6, 6) == null);
 }
 
 test "the selected words become text, lines and all" {
