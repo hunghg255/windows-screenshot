@@ -89,6 +89,11 @@ pub const Editor = struct {
     detecting: ?*ocr.Job = null,
     /// All the text found, to select in the panel.
     found: ui.TextArea,
+    /// The panel's selection, as last matched to the words.
+    found_synced: [2]usize = .{ 0, 0 },
+    /// `revision` when text was last copied: the button says so till it changes.
+    copied: u64 = 0,
+    copied_all: bool = false,
 
     // The view's own.
     cursor: @import("view.zig").Cursor = .none,
@@ -592,6 +597,7 @@ pub const Editor = struct {
             return false;
         };
         e.text = layer;
+        e.text.?.index() catch {};
         const all = e.text.?.all(e.gpa) catch null;
         defer if (all) |x| e.gpa.free(x);
         e.found.reset(all orelse "");
@@ -605,18 +611,40 @@ pub const Editor = struct {
         return std.fmt.bufPrint(&e.message_buf, "Found {d} line{s} of text. Drag over it to select · Ctrl+C: copy", .{ n, if (n == 1) "" else "s" }) catch "Text found.";
     }
 
-    /// Selects words `r` of the text, or none.
+    /// Selects words `r` of the text, or none; the panel selects them too.
     pub fn selectWords(e: *Editor, r: ?text_layer.Range) void {
         const t = if (e.text) |*x| x else return;
         if (std.meta.eql(t.selection, r)) return;
         t.selection = r;
+        if (t.starts.len == t.words.len) {
+            const b = if (r) |x| t.bytes(x) else [2]usize{ 0, 0 };
+            e.found.select(b[0], b[1]);
+            e.found_synced = b;
+        }
         e.touch();
     }
 
     pub fn selectAllText(e: *Editor) void {
         const t = if (e.text) |*x| x else return;
-        t.selectAll();
+        if (t.words.len > 0) e.selectWords(.{ .anchor = 0, .focus = t.words.len - 1 });
+    }
+
+    /// Text selected in the panel: its words are selected on the screenshot.
+    pub fn panelSelected(e: *Editor) void {
+        const t = if (e.text) |*x| x else return;
+        if (t.starts.len != t.words.len) return;
+        const now = [2]usize{ e.found.sel.lo(), e.found.sel.hi() };
+        if (std.mem.eql(usize, &now, &e.found_synced)) return;
+        e.found_synced = now;
+        const r = t.wordsIn(now[0], now[1]);
+        if (std.meta.eql(t.selection, r)) return;
+        t.selection = r;
         e.touch();
+    }
+
+    /// Whether text was just copied, and nothing changed since.
+    pub fn justCopied(e: *const Editor) bool {
+        return e.copied == e.revision;
     }
 
     /// Whether words are selected.
@@ -632,6 +660,9 @@ pub const Editor = struct {
         defer e.gpa.free(s);
         myzig.clipboard.writeText(s);
         e.saySuccess("Text copied to clipboard.");
+        e.touch();
+        e.copied = e.revision;
+        e.copied_all = everything;
     }
 
     /// The finished image.

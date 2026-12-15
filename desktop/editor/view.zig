@@ -8,6 +8,7 @@ const model = @import("model.zig");
 const scene = @import("scene.zig");
 const emojis = @import("emojis.zig");
 const editor_mod = @import("editor.zig");
+const text_layer = @import("text_layer.zig");
 const ui = myzig.ui;
 
 const Editor = editor_mod.Editor;
@@ -50,6 +51,7 @@ pub fn view(e: *Editor, c: *ui.Context) void {
     footer(e, c);
     if (e.editing != null) composer(e, c, bar);
     if (e.picker) picker(e, c, bar);
+    if (e.detecting != null) detectingBadge(c, bar);
 }
 
 fn wellOpen(e: *const Editor) bool {
@@ -297,22 +299,72 @@ fn textPanel(e: *Editor, c: *ui.Context) void {
     ui.key(c, "text");
     const panel = ui.div(c).column().w(panel_width).hFull().p(16).gap(12).bg(th.background).scrollY();
     defer panel.end();
+    const t = &e.text.?;
     {
         const line = ui.div(c).row().wFull().itemsCenter().justifyBetween();
         defer line.end();
-        ui.text(c, "Detected text", .{ .size = 14, .weight = .semibold });
+        {
+            const title = ui.div(c).column().gap(2);
+            defer title.end();
+            ui.text(c, "Detected text", .{ .size = 14, .weight = .semibold });
+            if (!t.empty()) {
+                const lines = t.lineCount();
+                ui.textf(c, .{ .size = 12, .color = th.muted }, "{d} line{s} · {d} word{s}", .{ lines, plural(lines), t.words.len, plural(t.words.len) });
+            }
+        }
         if (widgets.iconButton(c, "x", "Hide text (Esc)", .{})) return e.stopReading();
     }
-    const t = &e.text.?;
     if (t.empty()) {
-        ui.text(c, "Windows found no text in this screenshot.", .{ .size = 12, .color = th.muted, .wrap = true });
+        const box = ui.div(c).column().wFull().p(16).gap(8).itemsCenter().rounded(10).bg(th.surface);
+        defer box.end();
+        ui.icon(c, "scan-text", .{ .size = 28, .color = th.muted });
+        ui.text(c, "No text found", .{ .size = 13, .weight = .semibold });
+        ui.text(c, "Windows found no text in this screenshot. Small or low-contrast text may not be read.", .{ .size = 12, .color = th.muted, .wrap = true });
         return;
     }
     ui.text(c, "Drag over the text on the screenshot, or select it here.", .{ .size = 12, .color = th.muted, .wrap = true });
-    _ = ui.textArea(c, &e.found, .{ .width = .fill, .height = .{ .px = @max(120, c.size.h - toolbarHeight(c) - footer_height - 300) }, .size = 13, .read_only = true });
-    if (ui.button(c, "Copy selection", .{ .icon = "copy", .variant = .primary, .size = 13, .width = .fill, .disabled = t.selection == null or e.busy }).clicked) e.copyText(false);
-    if (ui.button(c, "Copy all text", .{ .icon = "copy", .size = 13, .width = .fill, .disabled = e.busy }).clicked) e.copyText(true);
-    ui.text(c, "Read on this device by Windows. Nothing is uploaded.", .{ .size = 12, .color = th.muted, .wrap = true });
+    _ = ui.textArea(c, &e.found, .{ .width = .fill, .height = .{ .px = @max(120, c.size.h - toolbarHeight(c) - footer_height - 320) }, .size = 13, .read_only = true });
+    // What is selected here shows on the screenshot too.
+    e.panelSelected();
+    const done = e.justCopied();
+    const n = if (t.selection) |r| r.last() - r.first() + 1 else 0;
+    const copy_one = if (done and !e.copied_all) "Copied" else if (n == 0) "Copy selection" else c.print("Copy {d} word{s}", .{ n, plural(n) });
+    if (ui.button(c, copy_one, .{ .icon = if (done and !e.copied_all) "check" else "copy", .variant = .primary, .size = 13, .width = .fill, .disabled = n == 0 or e.busy }).clicked) e.copyText(false);
+    if (ui.button(c, if (done and e.copied_all) "Copied" else "Copy all text", .{ .icon = if (done and e.copied_all) "check" else "copy", .size = 13, .width = .fill, .disabled = e.busy }).clicked) e.copyText(true);
+    {
+        const note = ui.div(c).row().wFull().gap(6).itemsCenter();
+        defer note.end();
+        ui.icon(c, "shield-check", .{ .size = 14, .color = th.muted });
+        ui.text(c, "Read on this device by Windows.", .{ .size = 12, .color = th.muted, .wrap = true });
+    }
+}
+
+fn plural(n: usize) []const u8 {
+    return if (n == 1) "" else "s";
+}
+
+/// Over the screenshot while Windows reads its text.
+fn detectingBadge(c: *ui.Context, top: f32) void {
+    const th = c.theme;
+    const width = 190;
+    const o = c.openOverlay(.{
+        .absolute = true,
+        .offset = .{ .x = panel_width + @max(0, (c.size.w - panel_width - width) / 2), .y = top + 16 },
+        .width = .{ .px = width },
+        .padding = .xy(14, 9),
+        .gap = 10,
+        .direction = .row,
+        .align_items = .center,
+        .justify = .center,
+        .radius = 999,
+        .background = th.surface,
+        .border = th.border,
+        .shadow = .{ .color = th.shadow, .blur = 18, .y = 6 },
+    }, "detecting");
+    _ = o;
+    defer ui.end(c);
+    ui.spinner(c, .{ .size = 16 });
+    ui.text(c, "Detecting text…", .{ .size = 13, .weight = .semibold });
 }
 
 fn label(c: *ui.Context, str: []const u8) void {
@@ -401,24 +453,49 @@ fn canvas(e: *Editor, c: *ui.Context, area: ui.Rect, wells: bool) void {
 
 fn render(e: *Editor, c: *ui.Context, gpa: std.mem.Allocator, m: Map, w: u32, h: u32) ![]u8 {
     const list = try e.visible(c.alloc());
-    return e.scene.show(gpa, w, h, .hex(around), m.place, e.look, list, if (e.reading) null else selection(e, m), try highlights(e, c.alloc(), m), m.k);
+    return e.scene.show(gpa, w, h, .hex(around), m.place, e.look, list, if (e.reading) null else selection(e, m), try textMarks(e, c.alloc(), m), m.k);
 }
 
-/// The words found, on the canvas, while they show.
-fn highlights(e: *const Editor, arena: std.mem.Allocator, m: Map) ![]const scene.Highlight {
-    if (!e.reading) return &.{};
-    const t = &(e.text orelse return &.{});
-    const out = try arena.alloc(scene.Highlight, t.words.len);
+/// The words found, on the canvas, while they show: runs of words, and
+/// the selected ones, as a text field shows its selection.
+fn textMarks(e: *const Editor, arena: std.mem.Allocator, m: Map) !?scene.TextMarks {
+    if (!e.reading) return null;
+    const t = &(e.text orelse return null);
+    if (t.words.len == 0) return .{ .words = &.{}, .selected = &.{} };
+    const all = try runs(t, arena, m, .{ .anchor = 0, .focus = t.words.len - 1 });
+    const selected = if (t.selection) |r| try runs(t, arena, m, r) else &.{};
+    return .{ .words = all, .selected = selected };
+}
+
+/// Words `r` on the canvas, those of a line next to each other as one.
+fn runs(t: *const text_layer.TextLayer, arena: std.mem.Allocator, m: Map, r: text_layer.Range) ![]const d2d.Rect {
     const x = m.frame.matrix;
-    for (t.words, out, 0..) |w, *h, i| {
-        const a = canvasPoint(x, w.left, w.top);
-        const b = canvasPoint(x, w.right, w.bottom);
-        h.* = .{
-            .rect = .{ .left = @min(a.x, b.x), .top = @min(a.y, b.y), .right = @max(a.x, b.x), .bottom = @max(a.y, b.y) },
-            .on = if (t.selection) |r| r.has(i) else false,
-        };
+    const pad: f64 = 2 * m.k / m.frame.scale;
+    var out: std.ArrayList(d2d.Rect) = .empty;
+    var i = r.first();
+    while (i <= r.last()) {
+        const a = t.words[i];
+        var top = a.top;
+        var bottom = a.bottom;
+        var j = i;
+        while (j + 1 <= r.last()) {
+            const b = t.words[j + 1];
+            // Apart by more than a gap between words: another column.
+            if (b.line != a.line or b.left - t.words[j].right > (bottom - top) * 1.5) break;
+            j += 1;
+            top = @min(top, b.top);
+            bottom = @max(bottom, b.bottom);
+        }
+        try out.append(arena, canvasRect(x, a.left - pad, top - pad, t.words[j].right + pad, bottom + pad));
+        i = j + 1;
     }
-    return out;
+    return out.items;
+}
+
+fn canvasRect(x: anytype, x0: f64, y0: f64, x1: f64, y1: f64) d2d.Rect {
+    const a = canvasPoint(x, x0, y0);
+    const b = canvasPoint(x, x1, y1);
+    return .{ .left = @min(a.x, b.x), .top = @min(a.y, b.y), .right = @max(a.x, b.x), .bottom = @max(a.y, b.y) };
 }
 
 /// A point of the capture on the canvas.
@@ -527,16 +604,22 @@ fn selectText(e: *Editor, c: *ui.Context, m: Map, over: bool) void {
     }
     if (!over or !c.input.pressed or e.blocked()) return;
     c.changed = true;
-    const i = (if (m.onFrame(c.input.mouse)) t.wordAt(p, slack(m)) else null) orelse return e.selectWords(null);
+    // A press near the text starts there, as in a document.
+    const i = (if (m.onFrame(c.input.mouse)) t.wordAt(p, near(m)) else null) orelse return e.selectWords(null);
     if (c.input.click_count >= 3) return e.selectAllText();
     if (c.input.click_count == 2) return e.selectWords(t.lineOf(i));
     e.selectWords(.{ .anchor = i, .focus = i });
     e.selecting = true;
 }
 
-/// How near a word, in pixels of the capture, a press takes it.
+/// How near a word, in pixels of the capture, the pointer shows a text cursor.
 fn slack(m: Map) f64 {
-    return 4 * m.k / m.frame.scale;
+    return 6 * m.k / m.frame.scale;
+}
+
+/// How near a word a press starts selecting.
+fn near(m: Map) f64 {
+    return 28 * m.k / m.frame.scale;
 }
 
 fn areaOf(a: model.Annotation) f64 {
@@ -703,7 +786,7 @@ fn picker(e: *Editor, c: *ui.Context, top: f32) void {
 
 // Icons.
 
-const icon_names = [_][]const u8{ "scan-text", "x", "lock", "lock-open", "rotate-cw", "rotate-ccw", "image-plus", "trash-2", "copy", "download", "monitor", "scan", "keyboard", "shield-check" };
+const icon_names = [_][]const u8{ "scan-text", "check", "x", "lock", "lock-open", "rotate-cw", "rotate-ccw", "image-plus", "trash-2", "copy", "download", "monitor", "scan", "keyboard", "shield-check" };
 
 /// Lucide's icons, by name (`ui.app_icons`).
 pub fn icons(name: []const u8) ?[]const u8 {
@@ -844,13 +927,14 @@ test "found text is selected by dragging over it, and hidden by Escape" {
     var f: Fixture = .{};
     try f.init();
     defer f.deinit();
-    var layer: @import("text_layer.zig").TextLayer = .{ .arena = .init(testing.allocator) };
-    layer.words = try layer.arena.allocator().dupe(@import("text_layer.zig").Word, &.{
+    var layer: text_layer.TextLayer = .{ .arena = .init(testing.allocator) };
+    layer.words = try layer.arena.allocator().dupe(text_layer.Word, &.{
         .{ .text = "Xin", .left = 10, .top = 10, .right = 40, .bottom = 30, .line = 0 },
         .{ .text = "chào", .left = 50, .top = 10, .right = 90, .bottom = 30, .line = 0 },
         .{ .text = "bạn", .left = 10, .top = 50, .right = 40, .bottom = 70, .line = 1 },
     });
     f.e.text = layer;
+    try f.e.text.?.index();
     f.e.found.reset("Xin chào\nbạn");
     f.e.toggleText();
     try testing.expect(f.e.reading);
@@ -863,6 +947,14 @@ test "found text is selected by dragging over it, and hidden by Escape" {
     try testing.expectEqual(@as(usize, 1), r.first());
     try testing.expectEqual(@as(usize, 2), r.last());
     try testing.expect(f.e.textSelected());
+    // The panel selects the same text...
+    try testing.expectEqual(@as(usize, 4), f.e.found.sel.lo());
+    try testing.expectEqual(@as(usize, 15), f.e.found.sel.hi());
+    // ...and what it selects shows on the screenshot.
+    f.e.found.select(0, 2);
+    f.t.frame();
+    try testing.expectEqual(@as(usize, 0), f.e.text.?.selection.?.last());
+    f.e.selectWords(.{ .anchor = 1, .focus = 2 });
     // A double press takes the line.
     f.t.doubleClick(left + 20, upper + 20);
     try testing.expectEqual(@as(usize, 1), f.e.text.?.selection.?.last());
