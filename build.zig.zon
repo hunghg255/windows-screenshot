@@ -6,10 +6,20 @@
     .dependencies = .{
         // A checkout of https://github.com/hunghg255/myzig next to this one.
         .myzig = .{ .path = "../myzig" },
+        // Built by third_party/tesseract/build.zig.
+        .tesseract = .{
+            .url = "https://github.com/tesseract-ocr/tesseract/archive/refs/tags/5.5.2.tar.gz",
+            .hash = "N-V-__8AAD54fABx_lxeEyaEUZi2iozZ5tN7aotr7wH4elO_",
+        },
+        .leptonica = .{
+            .url = "https://github.com/DanBloomberg/leptonica/archive/refs/tags/1.86.0.tar.gz",
+            .hash = "N-V-__8AAK7VeQHubT7ThQ955_xnm3q8SpADt_3X42DSUVPn",
+        },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "desktop",
+        "third_party",
     },
 }

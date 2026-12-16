@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 60
     outputs:
       artifact: ${{ steps.artifact.outputs.artifact-id }}
     defaults:

@@ -10,6 +10,7 @@
 const std = @import("std");
 const com = @import("com.zig");
 const text_layer = @import("editor/text_layer.zig");
+const tesseract = @import("tesseract.zig");
 const d2d = @import("d2d.zig");
 
 const Object = com.Object;
@@ -27,6 +28,7 @@ const IID_IAsyncInfo = GUID.parse("00000036-0000-0000-c000-000000000046");
 const IID_IRandomAccessStream = GUID.parse("905a0fe1-bc53-11df-8c49-001e4fc686da");
 const IID_IBitmapDecoderStatics = GUID.parse("438ccb26-bcef-4e95-bad6-23a822e58d01");
 const IID_IBitmapFrameWithSoftwareBitmap = GUID.parse("fe287c9a-420c-4963-87ad-691436e08383");
+const IID_IGlobalizationPreferencesStatics = GUID.parse("01bf4326-ed37-4e96-b0e9-c1340d1ea158");
 const IID_IOcrEngineStatics = GUID.parse("5bffa85a-3384-3540-9940-699120d428a8");
 const IID_ILanguageFactory = GUID.parse("9b0252ac-0c27-44f8-b792-9793fb66c63e");
 
@@ -53,6 +55,8 @@ const slot = struct {
     // IOcrEngine
     const recognize_async = 6;
     const recognizer_language = 7;
+    // IGlobalizationPreferencesStatics
+    const user_languages = 9;
     // ILanguageFactory
     const create_language = 6;
     // ILanguage
@@ -209,10 +213,16 @@ fn recognize(j: *Job) Error!void {
 
     const engines = try s.factory("Windows.Media.Ocr.OcrEngine", &IID_IOcrEngineStatics);
     defer com.release(engines);
-    layer.languages = try available(s, arena, engines);
-    const engine = try engineFor(s, engines, j.language) orelse return error.NoTextLanguage;
-    defer com.release(engine);
-    if (get(?Object, engine, slot.recognizer_language) catch null) |language| {
+    layer.languages = try withVietnamese(arena, try available(s, arena, engines));
+    // Windows has no Vietnamese: it finds the lines in a language it has,
+    // and Tesseract reads them.
+    const vietnamese = readsVietnamese(j.language orelse if (userHasVietnamese(s, arena)) tesseract.language.tag else null, layer.languages);
+    const maybe_engine = try engineFor(s, engines, j.language);
+    defer com.release(maybe_engine);
+    if (maybe_engine == null and !vietnamese) return error.NoTextLanguage;
+    if (vietnamese) {
+        layer.language = tesseract.language;
+    } else if (get(?Object, maybe_engine.?, slot.recognizer_language) catch null) |language| {
         defer com.release(language);
         layer.language = try describe(s, arena, language);
     }
@@ -227,6 +237,25 @@ fn recognize(j: *Job) Error!void {
     const px: d2d.Pixels = .{ .width = j.width, .height = j.height, .bgra = j.pixels };
     const big = if (k > 1) d2d.enlarged(pa, px, w, h) catch px else px;
     defer if (big.bgra.ptr != px.bgra.ptr) big.deinit(pa);
+    // From the enlarged pixels back to the capture's.
+    const kx = @as(f64, @floatFromInt(big.width)) / @as(f64, @floatFromInt(j.width));
+    const ky = @as(f64, @floatFromInt(big.height)) / @as(f64, @floatFromInt(j.height));
+    var words = if (maybe_engine) |engine| try recognizeWords(s, arena, engine, big, cancel) else &.{};
+    if (vietnamese) words = try tesseract.read(arena, big.width, big.height, big.bgra, words, cancel);
+    const out = try arena.dupe(Word, words);
+    for (out) |*x| {
+        x.left /= kx;
+        x.right /= kx;
+        x.top /= ky;
+        x.bottom /= ky;
+    }
+    layer.words = out;
+}
+
+/// The words Windows reads on `big`, in its pixels, line by line.
+fn recognizeWords(s: Strings, arena: std.mem.Allocator, engine: Object, big: d2d.Pixels, cancel: *const std.atomic.Value(bool)) Error![]const Word {
+    const a = s.a;
+    const pa = std.heap.page_allocator;
     const file = try bmp(pa, big.width, big.height, big.bgra);
     defer pa.free(file);
     if (cancel.load(.acquire)) return error.Cancelled;
@@ -267,9 +296,6 @@ fn recognize(j: *Job) Error!void {
     }
     const width: f64 = @floatFromInt(big.width);
     const height: f64 = @floatFromInt(big.height);
-    // From the enlarged pixels back to the capture's.
-    const kx = width / @as(f64, @floatFromInt(j.width));
-    const ky = height / @as(f64, @floatFromInt(j.height));
 
     var words: std.ArrayList(Word) = .empty;
     const lines = try getObject(result, slot.result_lines);
@@ -296,17 +322,51 @@ fn recognize(j: *Job) Error!void {
             const t = try s.utf8(arena, hs);
             if (t.len == 0) continue;
             var x = turned(.{ .text = t, .left = r.x, .top = r.y, .right = @as(f64, r.x) + r.width, .bottom = @as(f64, r.y) + r.height, .line = line_index }, angle, width, height);
-            x.left = std.math.clamp(x.left, 0, width) / kx;
-            x.right = std.math.clamp(x.right, 0, width) / kx;
-            x.top = std.math.clamp(x.top, 0, height) / ky;
-            x.bottom = std.math.clamp(x.bottom, 0, height) / ky;
+            x.left = std.math.clamp(x.left, 0, width);
+            x.right = std.math.clamp(x.right, 0, width);
+            x.top = std.math.clamp(x.top, 0, height);
+            x.bottom = std.math.clamp(x.bottom, 0, height);
             if (x.right <= x.left or x.bottom <= x.top) continue;
             try words.append(arena, x);
             added = true;
         }
         if (added) line_index += 1;
     }
-    layer.words = words.items;
+    return words.items;
+}
+
+/// Whether Tesseract reads the text in `tag`: it is Vietnamese, and
+/// Windows cannot itself.
+fn readsVietnamese(tag: ?[]const u8, languages: []const text_layer.Language) bool {
+    if (languages.len == 0 or languages[languages.len - 1].tag.ptr != tesseract.language.tag.ptr) return false;
+    return isVietnamese(tag orelse return false);
+}
+
+/// Whether Vietnamese is among the languages of the Windows profile:
+/// the text is read in it until another is chosen.
+fn userHasVietnamese(s: Strings, arena: std.mem.Allocator) bool {
+    const prefs = s.factory("Windows.System.UserProfile.GlobalizationPreferences", &IID_IGlobalizationPreferencesStatics) catch return false;
+    defer com.release(prefs);
+    const list = getObject(prefs, slot.user_languages) catch return false;
+    defer com.release(list);
+    const n = get(u32, list, slot.vector_size) catch return false;
+    for (0..n) |i| {
+        var h: HSTRING = null;
+        ok(com.callAs(HRESULT, list, slot.vector_get_at, .{ @as(u32, @intCast(i)), &h })) catch return false;
+        defer _ = s.a.WindowsDeleteString(h);
+        if (isVietnamese(s.utf8(arena, h) catch return false)) return true;
+    }
+    return false;
+}
+
+fn isVietnamese(tag: []const u8) bool {
+    return std.mem.eql(u8, tag, "vi") or std.mem.startsWith(u8, tag, "vi-");
+}
+
+/// Windows' languages, and Tesseract's Vietnamese when it is not one.
+fn withVietnamese(arena: std.mem.Allocator, languages: []const text_layer.Language) Error![]const text_layer.Language {
+    for (languages) |l| if (isVietnamese(l.tag)) return languages;
+    return std.mem.concat(arena, text_layer.Language, &.{ languages, &.{tesseract.language} });
 }
 
 /// How much to enlarge a capture before reading it: text a few times its
@@ -511,4 +571,20 @@ test "a word measured level turns back onto the capture" {
     try testing.expectApproxEqAbs(@as(f64, 40), t.top, 1e-9);
     try testing.expectApproxEqAbs(@as(f64, 55), t.right, 1e-9);
     try testing.expectApproxEqAbs(@as(f64, 60), t.bottom, 1e-9);
+}
+
+test "Vietnamese is offered once, and read by Tesseract when chosen" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const all = try withVietnamese(ar, &.{.{ .tag = "en-US", .name = "English" }});
+    try testing.expectEqual(2, all.len);
+    try testing.expectEqualStrings("vi", all[1].tag);
+    try testing.expect(readsVietnamese("vi", all));
+    try testing.expect(!readsVietnamese("en-US", all));
+    try testing.expect(!readsVietnamese(null, all));
+    // One Windows reads itself.
+    const own = try withVietnamese(ar, &.{.{ .tag = "vi-VN", .name = "Tiếng Việt" }});
+    try testing.expectEqual(1, own.len);
+    try testing.expect(!readsVietnamese("vi", own));
 }

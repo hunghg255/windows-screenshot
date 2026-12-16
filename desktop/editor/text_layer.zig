@@ -41,7 +41,7 @@ pub const Range = struct {
     }
 };
 
-/// A language Windows reads text in: its BCP-47 tag, and its name.
+/// A language text is read in: its BCP-47 tag, and its name.
 pub const Language = struct { tag: []const u8, name: []const u8 };
 
 pub const TextLayer = struct {

@@ -6,6 +6,7 @@ This Windows screenshot and annotation app is native Zig on myzig: no WebView, n
 
 - `desktop/main.zig`: state, windows, capture flow, tray. `win32.zig`: GDI capture, displays, global shortcuts, window hooks. `overlay.zig`: region selection (plain Win32 windows). `settings_view.zig`, `settings.zig`, `widgets.zig`, `geometry.zig`, `image.zig` (composite, PNG).
 - `desktop/editor/`: `model.zig` (annotations, hit testing, transforms; pure), `scene.zig` (preview and export, one renderer), `assets.zig` (inserted images), `editor.zig` (state and actions), `view.zig` (myzig UI), `emojis.zig`.
+- `desktop/ocr.zig`: text detection with Windows OCR; `tesseract.zig`: Vietnamese, which Windows lacks, with Tesseract, built by `third_party/tesseract/`.
 - `desktop/d2d.zig`, `com.zig`: Direct2D, DirectWrite and WIC.
 - `tests/`: Vitest tests of the release scripts; `assets/`: the icon; `scripts/`: release; `documentation/`: the docs site.
 - `build/`, `.myzig/`, `.zig-cache/`, `zig-out/` and `release/`: generated; do not edit.

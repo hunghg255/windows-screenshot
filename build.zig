@@ -1,4 +1,5 @@
 const std = @import("std");
+const tesseract = @import("third_party/tesseract/build.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -16,6 +17,9 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .imports = &.{.{ .name = "myzig", .module = myzig }},
     });
+    // Reads Vietnamese, which Windows' OCR does not (desktop/tesseract.zig).
+    const tess = tesseract.add(b, target);
+    addTesseract(b, root, tess);
     if (win32_res) |res| if (target.result.os.tag == .windows) root.addObjectFile(.{ .cwd_relative = res });
 
     const exe = b.addExecutable(.{ .name = "screenshot", .root_module = root });
@@ -27,11 +31,18 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run the app").dependOn(&run.step);
 
-    const tests = b.addTest(.{ .root_module = b.createModule(.{
+    const tests_root = b.createModule(.{
         .root_source_file = b.path("desktop/tests.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "myzig", .module = myzig }},
-    }) });
+    });
+    addTesseract(b, tests_root, tess);
+    const tests = b.addTest(.{ .root_module = tests_root });
     b.step("test", "Run the tests").dependOn(&b.addRunArtifact(tests).step);
+}
+
+fn addTesseract(b: *std.Build, module: *std.Build.Module, lib: *std.Build.Step.Compile) void {
+    module.linkLibrary(lib);
+    module.addAnonymousImport("vie.traineddata", .{ .root_source_file = b.path("third_party/tesseract/vie.traineddata") });
 }

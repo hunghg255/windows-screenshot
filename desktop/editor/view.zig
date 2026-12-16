@@ -337,7 +337,7 @@ fn textPanel(e: *Editor, c: *ui.Context) void {
         const note = ui.div(c).row().wFull().gap(6).itemsCenter();
         defer note.end();
         ui.icon(c, "shield-check", .{ .size = 14, .color = th.muted });
-        ui.text(c, "Read on this device by Windows.", .{ .size = 12, .color = th.muted, .wrap = true });
+        ui.text(c, "Read on this device.", .{ .size = 12, .color = th.muted, .wrap = true });
     }
 }
 

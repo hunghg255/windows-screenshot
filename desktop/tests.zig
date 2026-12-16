@@ -11,6 +11,7 @@ test {
     _ = @import("geometry.zig");
     _ = @import("image.zig");
     _ = @import("ocr.zig");
+    _ = @import("tesseract.zig");
     _ = @import("overlay.zig");
     _ = @import("settings.zig");
     _ = @import("settings_view.zig");
