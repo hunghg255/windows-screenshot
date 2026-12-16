@@ -87,6 +87,10 @@ pub const Editor = struct {
     /// A drag is selecting words.
     selecting: bool = false,
     detecting: ?*ocr.Job = null,
+    /// The language to detect text in (a tag, owned); null: the user's.
+    text_language: ?[]u8 = null,
+    /// The language list's state, in the panel.
+    language_menu: ui.SelectState = .{},
     /// All the text found, to select in the panel.
     found: ui.TextArea,
     /// The panel's selection, as last matched to the words.
@@ -127,6 +131,7 @@ pub const Editor = struct {
     pub fn destroy(e: *Editor) void {
         if (e.detecting) |j| j.abandon(e.gpa);
         if (e.text) |*t| t.deinit();
+        if (e.text_language) |l| e.gpa.free(l);
         e.found.deinit();
         e.freeEmoji();
         e.scene.deinit();
@@ -582,7 +587,7 @@ pub const Editor = struct {
     pub fn detectText(e: *Editor) !void {
         if (e.detecting != null) return;
         const o = e.scene.original;
-        e.detecting = try ocr.Job.start(e.gpa, o.width, o.height, o.bgra);
+        e.detecting = try ocr.Job.start(e.gpa, o.width, o.height, o.bgra, e.text_language);
         e.say("Detecting text...");
     }
 
@@ -609,6 +614,22 @@ pub const Editor = struct {
     fn foundMessage(e: *Editor) []const u8 {
         const n = e.text.?.lineCount();
         return std.fmt.bufPrint(&e.message_buf, "Found {d} line{s} of text. Drag over it to select · Ctrl+C: copy", .{ n, if (n == 1) "" else "s" }) catch "Text found.";
+    }
+
+    /// Detects the text again, in language `tag`.
+    pub fn chooseTextLanguage(e: *Editor, tag: []const u8) void {
+        if (e.blocked()) return;
+        const t = if (e.text) |*x| x else return;
+        if (std.mem.eql(u8, t.language.tag, tag)) return;
+        const own = e.gpa.dupe(u8, tag) catch return e.say("Not enough memory.");
+        if (e.text_language) |l| e.gpa.free(l);
+        e.text_language = own;
+        e.stopReading();
+        t.deinit();
+        e.text = null;
+        e.found.reset("");
+        e.found_synced = .{ 0, 0 };
+        e.ask(.detect_text);
     }
 
     /// Selects words `r` of the text, or none; the panel selects them too.
@@ -842,4 +863,25 @@ test "an image is inserted within the capture" {
     try testing.expectEqual(@as(usize, 1), e.assets.list.items.len);
     e.insert(io, gif, false);
     try testing.expectEqualStrings(message(error.InvalidImageType), e.message);
+}
+
+test "another language reads the text again" {
+    var h: TestHost = .{};
+    const e = try testEditor(&h);
+    defer e.destroy();
+    var layer: text_layer.TextLayer = .{ .arena = .init(testing.allocator) };
+    const ar = layer.arena.allocator();
+    layer.languages = try ar.dupe(text_layer.Language, &.{ .{ .tag = "en-US", .name = "English" }, .{ .tag = "vi", .name = "Tiếng Việt" } });
+    layer.language = layer.languages[0];
+    layer.words = try ar.dupe(text_layer.Word, &.{.{ .text = "Vi", .left = 1, .top = 1, .right = 9, .bottom = 9, .line = 0 }});
+    e.text = layer;
+    e.toggleText();
+    try testing.expect(e.reading);
+    // The same one: nothing happens.
+    e.chooseTextLanguage("en-US");
+    try testing.expect(e.text != null and h.last == null);
+    e.chooseTextLanguage(e.text.?.languages[1].tag);
+    try testing.expect(e.text == null and !e.reading and e.busy);
+    try testing.expectEqualStrings("vi", e.text_language.?);
+    try testing.expectEqual(Request.detect_text, h.last.?);
 }
