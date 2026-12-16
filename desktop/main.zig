@@ -180,6 +180,7 @@ pub const State = struct {
     fn showEditor(s: *State) !void {
         const e = try Editor.create(s.gpa, s.image.?, .{ .ctx = s, .request = onEditorRequest });
         s.editor = e;
+        if (s.settings.value.ocrLanguage) |l| e.text_language = s.gpa.dupe(u8, l) catch null;
         const w = try s.app.newWindow(.{
             .title = "Screenshot",
             .width = 1120,
@@ -274,6 +275,16 @@ pub const State = struct {
             s.addWarning("Image saved, but the last folder could not be remembered.");
     }
 
+    /// Keeps the language text is detected in for the next captures.
+    fn rememberTextLanguage(s: *State, tag: ?[]const u8) void {
+        const now = s.settings.value.ocrLanguage;
+        if (tag == null or (now != null and std.mem.eql(u8, now.?, tag.?))) return;
+        var next = s.settings.value;
+        next.ocrLanguage = tag;
+        s.settings.set(s.gpa, next) catch return;
+        settings.persist(s.gpa, s.io, s.config_path, s.settings.value) catch {};
+    }
+
     fn insert(s: *State, e: *Editor, id: u32, background: bool) !void {
         const paths = try myzig.dialog.open(s.gpa, .{ .title = "Insert image", .extensions = &assets.extensions });
         defer if (paths) |p| myzig.dialog.freePaths(s.gpa, p);
@@ -320,10 +331,13 @@ pub const State = struct {
                 },
                 .detect_text, .detect_poll => {
                     const e = s.editor orelse return;
-                    if (step == .detect_text) e.detectText() catch |err| {
-                        e.say(message(err));
-                        e.busy = false;
-                    };
+                    if (step == .detect_text) {
+                        s.rememberTextLanguage(e.text_language);
+                        e.detectText() catch |err| {
+                            e.say(message(err));
+                            e.busy = false;
+                        };
+                    }
                     // Windows reads the text on a thread: see whether it is done.
                     if (e.detectingText()) s.later(40, .detect_poll);
                     if (s.editor_window) |w| w.redraw();

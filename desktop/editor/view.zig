@@ -314,6 +314,8 @@ fn textPanel(e: *Editor, c: *ui.Context) void {
         }
         if (widgets.iconButton(c, "x", "Hide text (Esc)", .{})) return e.stopReading();
     }
+    // Another language: the text is read again, and `t` is gone.
+    if (languagePicker(e, c, t)) return;
     if (t.empty()) {
         const box = ui.div(c).column().wFull().p(16).gap(8).itemsCenter().rounded(10).bg(th.surface);
         defer box.end();
@@ -337,6 +339,33 @@ fn textPanel(e: *Editor, c: *ui.Context) void {
         ui.icon(c, "shield-check", .{ .size = 14, .color = th.muted });
         ui.text(c, "Read on this device by Windows.", .{ .size = 12, .color = th.muted, .wrap = true });
     }
+}
+
+/// The language the text was read in; true when another was chosen, to
+/// read the text again.
+fn languagePicker(e: *Editor, c: *ui.Context, t: *const text_layer.TextLayer) bool {
+    const th = c.theme;
+    if (t.language.name.len == 0) return false;
+    const line = ui.div(c).column().wFull().gap(4);
+    defer line.end();
+    label(c, "Language");
+    if (t.languages.len < 2) {
+        ui.text(c, t.language.name, .{ .size = 13 });
+        ui.text(c, "Add a language with its OCR feature in Windows Settings > Time & language to read another.", .{ .size = 12, .color = th.muted, .wrap = true });
+        return false;
+    }
+    const names = c.alloc().alloc([]const u8, t.languages.len) catch return false;
+    var chosen: usize = 0;
+    for (t.languages, names, 0..) |l, *n, i| {
+        n.* = l.name;
+        if (std.mem.eql(u8, l.tag, t.language.tag)) chosen = i;
+    }
+    const before = chosen;
+    const r = ui.select(c, &chosen, names, &e.language_menu, .{ .width = .fill, .size = 13, .label = "Text language", .disabled = e.busy });
+    if (!r.changed or chosen == before) return false;
+    e.chooseTextLanguage(t.languages[chosen].tag);
+    c.changed = true;
+    return e.text == null;
 }
 
 fn plural(n: usize) []const u8 {
