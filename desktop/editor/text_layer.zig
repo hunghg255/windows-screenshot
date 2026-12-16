@@ -41,9 +41,15 @@ pub const Range = struct {
     }
 };
 
+/// A language Windows reads text in: its BCP-47 tag, and its name.
+pub const Language = struct { tag: []const u8, name: []const u8 };
+
 pub const TextLayer = struct {
     /// Owns the words and their texts.
     arena: std.heap.ArenaAllocator,
+    /// The language it was read in, and those it could be.
+    language: Language = .{ .tag = "", .name = "" },
+    languages: []const Language = &.{},
     words: []const Word = &.{},
     selection: ?Range = null,
     /// Where each word starts in `all` (`index`).

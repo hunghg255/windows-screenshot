@@ -12,6 +12,8 @@ pub const Shortcuts = struct {
 pub const Settings = struct {
     shortcuts: Shortcuts,
     lastDirectory: ?[]const u8 = null,
+    /// The language text is detected in (a BCP-47 tag); null: the user's.
+    ocrLanguage: ?[]const u8 = null,
 };
 
 pub const default_shortcuts: Shortcuts = .{ .full = "Ctrl+Alt+F", .region = "Ctrl+Alt+R" };
@@ -76,13 +78,16 @@ pub const Owned = struct {
         const region = try gpa.dupe(u8, s.shortcuts.region);
         errdefer gpa.free(region);
         const last = if (s.lastDirectory) |d| try gpa.dupe(u8, d) else null;
-        return .{ .value = .{ .shortcuts = .{ .full = full, .region = region }, .lastDirectory = last } };
+        errdefer if (last) |d| gpa.free(d);
+        const ocr = if (s.ocrLanguage) |l| try gpa.dupe(u8, l) else null;
+        return .{ .value = .{ .shortcuts = .{ .full = full, .region = region }, .lastDirectory = last, .ocrLanguage = ocr } };
     }
 
     pub fn deinit(o: *Owned, gpa: std.mem.Allocator) void {
         gpa.free(o.value.shortcuts.full);
         gpa.free(o.value.shortcuts.region);
         if (o.value.lastDirectory) |d| gpa.free(d);
+        if (o.value.ocrLanguage) |l| gpa.free(l);
         o.* = undefined;
     }
 
@@ -221,11 +226,12 @@ test "settings survive a round trip, and bad files fall back to the defaults" {
     try testing.expectEqualStrings("", missing.warning);
     try testing.expectEqualStrings("Ctrl+Alt+F", missing.settings.value.shortcuts.full);
 
-    try persist(gpa, io, path, .{ .shortcuts = .{ .full = "Ctrl+1", .region = "Ctrl+2" }, .lastDirectory = "C:\\Pictures" });
+    try persist(gpa, io, path, .{ .shortcuts = .{ .full = "Ctrl+1", .region = "Ctrl+2" }, .lastDirectory = "C:\\Pictures", .ocrLanguage = "vi" });
     var saved = try load(gpa, io, path);
     defer saved.settings.deinit(gpa);
     try testing.expectEqualStrings("Ctrl+1", saved.settings.value.shortcuts.full);
     try testing.expectEqualStrings("C:\\Pictures", saved.settings.value.lastDirectory.?);
+    try testing.expectEqualStrings("vi", saved.settings.value.ocrLanguage.?);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"shortcuts\":{\"full\":\"F\",\"region\":\"G\"}}" });
     var bad = try load(gpa, io, path);

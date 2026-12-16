@@ -202,17 +202,34 @@ pub const Graphics = struct {
 
     /// The pixels made `w` × `h`, each the average of those it covers.
     pub fn scaled(g: *const Graphics, gpa: std.mem.Allocator, px: Pixels, w: u32, h: u32) !Pixels {
-        const source = try make(g.wic, 20, .{ px.width, px.height, &pbgra, px.width * 4, @as(u32, @intCast(px.bgra.len)), px.bgra.ptr });
-        defer com.release(source);
-        const scaler = try make(g.wic, 11, .{});
-        defer com.release(scaler);
-        try call(scaler, 8, .{ source, w, h, @as(u32, 3) }); // Fant
-        const out: Pixels = .{ .width = w, .height = h, .bgra = try gpa.alloc(u8, @as(usize, w) * h * 4) };
-        errdefer out.deinit(gpa);
-        try copySource(scaler, out);
-        return out;
+        return resizeWith(g.wic, gpa, px, w, h, .fant);
     }
 };
+
+const Interpolation = enum(u32) { fant = 3, cubic = 4 };
+
+fn resizeWith(wic: Object, gpa: std.mem.Allocator, px: Pixels, w: u32, h: u32, mode: Interpolation) !Pixels {
+    const source = try make(wic, 20, .{ px.width, px.height, &pbgra, px.width * 4, @as(u32, @intCast(px.bgra.len)), px.bgra.ptr });
+    defer com.release(source);
+    const scaler = try make(wic, 11, .{});
+    defer com.release(scaler);
+    try call(scaler, 8, .{ source, w, h, @backingInt(mode) });
+    const out: Pixels = .{ .width = w, .height = h, .bgra = try gpa.alloc(u8, @as(usize, w) * h * 4) };
+    errdefer out.deinit(gpa);
+    try copySource(scaler, out);
+    return out;
+}
+
+/// The pixels enlarged to `w` × `h`, smoothly (high quality cubic), on any
+/// thread whose COM is initialized: no Direct2D needed.
+pub fn enlarged(gpa: std.mem.Allocator, px: Pixels, w: u32, h: u32) !Pixels {
+    var out: ?Object = null;
+    try com.check(CoCreateInstance(&comptime GUID.parse("cacaf262-9370-4615-a13b-9f5539da4c0a"), null, 1, &comptime GUID.parse("ec5ec8a9-c395-4314-9c77-54d7a935ff70"), &out));
+    const wic = out orelse return error.Graphics;
+    defer com.release(wic);
+    // High quality cubic came with Windows 10; Fant otherwise.
+    return resizeWith(wic, gpa, px, w, h, .cubic) catch resizeWith(wic, gpa, px, w, h, .fant);
+}
 
 fn copySource(source: Object, out: Pixels) !void {
     const all: ?*const anyopaque = null;
@@ -506,4 +523,18 @@ test "EXIF's orientations" {
     defer u.deinit(gpa);
     try testing.expectEqual(@as(u8, 2), u.bgra[0]);
     try testing.expectEqual(px.bgra.ptr, (try oriented(gpa, px, 1)).bgra.ptr);
+}
+
+test "pixels are enlarged, off Direct2D" {
+    const gpa = std.testing.allocator;
+    var g = try Graphics.init();
+    defer g.deinit();
+    var px = [_]u8{ 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255 };
+    const big = try enlarged(gpa, .{ .width = 2, .height = 2, .bgra = &px }, 8, 8);
+    defer big.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 8), big.width);
+    // Black on the left, white on the right (and grays between on Windows,
+    // whose scaler is cubic: Wine's is not).
+    try std.testing.expect(big.bgra[0] < 40 and big.bgra[7 * 4] > 215);
+    try std.testing.expectEqual(@as(usize, 8 * 8 * 4), big.bgra.len);
 }

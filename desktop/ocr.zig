@@ -10,6 +10,7 @@
 const std = @import("std");
 const com = @import("com.zig");
 const text_layer = @import("editor/text_layer.zig");
+const d2d = @import("d2d.zig");
 
 const Object = com.Object;
 const HRESULT = com.HRESULT;
@@ -27,6 +28,7 @@ const IID_IRandomAccessStream = GUID.parse("905a0fe1-bc53-11df-8c49-001e4fc686da
 const IID_IBitmapDecoderStatics = GUID.parse("438ccb26-bcef-4e95-bad6-23a822e58d01");
 const IID_IBitmapFrameWithSoftwareBitmap = GUID.parse("fe287c9a-420c-4963-87ad-691436e08383");
 const IID_IOcrEngineStatics = GUID.parse("5bffa85a-3384-3540-9940-699120d428a8");
+const IID_ILanguageFactory = GUID.parse("9b0252ac-0c27-44f8-b792-9793fb66c63e");
 
 // Vtable slots: IUnknown is 0..2, IInspectable 3..5, an interface's own
 // methods start at 6.
@@ -45,9 +47,17 @@ const slot = struct {
     const get_software_bitmap_async = 6;
     // IOcrEngineStatics
     const max_image_dimension = 6;
+    const available_recognizer_languages = 7;
+    const try_create_from_language = 9;
     const try_create_from_user_profile_languages = 10;
     // IOcrEngine
     const recognize_async = 6;
+    const recognizer_language = 7;
+    // ILanguageFactory
+    const create_language = 6;
+    // ILanguage
+    const language_tag = 6;
+    const language_native_name = 8;
     // IOcrResult
     const result_lines = 6;
     const result_text_angle = 7;
@@ -185,8 +195,10 @@ pub fn bmp(gpa: std.mem.Allocator, width: u32, height: u32, bgra: []const u8) ![
     return out;
 }
 
-/// The words of a BMP, in pixels of its image, line by line.
-fn recognize(layer: *TextLayer, file: []const u8, cancel: *const std.atomic.Value(bool)) Error!void {
+/// Reads the words of `j`'s pixels, in pixels of them, line by line.
+fn recognize(j: *Job) Error!void {
+    const layer = &j.layer;
+    const cancel = &j.cancel;
     const a = loadApi() orelse return error.TextDetectionUnavailable;
     const s: Strings = .{ .a = a };
     const arena = layer.arena.allocator();
@@ -194,6 +206,30 @@ fn recognize(layer: *TextLayer, file: []const u8, cancel: *const std.atomic.Valu
     const init = a.RoInitialize(1);
     if (init < 0) return error.TextDetectionUnavailable;
     defer a.RoUninitialize();
+
+    const engines = try s.factory("Windows.Media.Ocr.OcrEngine", &IID_IOcrEngineStatics);
+    defer com.release(engines);
+    layer.languages = try available(s, arena, engines);
+    const engine = try engineFor(s, engines, j.language) orelse return error.NoTextLanguage;
+    defer com.release(engine);
+    if (get(?Object, engine, slot.recognizer_language) catch null) |language| {
+        defer com.release(language);
+        layer.language = try describe(s, arena, language);
+    }
+
+    // Small text reads better larger: the pixels are enlarged first, up to
+    // what the engine takes.
+    const limit = get(u32, engines, slot.max_image_dimension) catch max_side;
+    const k = enlargement(j.width, j.height, limit);
+    const w: u32 = @intFromFloat(@round(@as(f64, @floatFromInt(j.width)) * k));
+    const h: u32 = @intFromFloat(@round(@as(f64, @floatFromInt(j.height)) * k));
+    const pa = std.heap.page_allocator;
+    const px: d2d.Pixels = .{ .width = j.width, .height = j.height, .bgra = j.pixels };
+    const big = if (k > 1) d2d.enlarged(pa, px, w, h) catch px else px;
+    defer if (big.bgra.ptr != px.bgra.ptr) big.deinit(pa);
+    const file = try bmp(pa, big.width, big.height, big.bgra);
+    defer pa.free(file);
+    if (cancel.load(.acquire)) return error.Cancelled;
 
     const stream = a.SHCreateMemStream(file.ptr, @intCast(file.len)) orelse return error.OutOfMemory;
     defer com.release(stream);
@@ -215,11 +251,6 @@ fn recognize(layer: *TextLayer, file: []const u8, cancel: *const std.atomic.Valu
     const bitmap = try wait(bitmap_op, cancel);
     defer com.release(bitmap);
 
-    const engines = try s.factory("Windows.Media.Ocr.OcrEngine", &IID_IOcrEngineStatics);
-    defer com.release(engines);
-    const engine = (try get(?Object, engines, slot.try_create_from_user_profile_languages)) orelse return error.NoTextLanguage;
-    defer com.release(engine);
-
     if (cancel.load(.acquire)) return error.Cancelled;
     var recognize_op: ?*anyopaque = null;
     try ok(com.callAs(HRESULT, engine, slot.recognize_async, .{ bitmap, &recognize_op }));
@@ -234,7 +265,11 @@ fn recognize(layer: *TextLayer, file: []const u8, cancel: *const std.atomic.Valu
         defer com.release(reference);
         angle = get(f64, reference, slot.reference_value) catch 0;
     }
-    const width, const height = bmpSize(file);
+    const width: f64 = @floatFromInt(big.width);
+    const height: f64 = @floatFromInt(big.height);
+    // From the enlarged pixels back to the capture's.
+    const kx = width / @as(f64, @floatFromInt(j.width));
+    const ky = height / @as(f64, @floatFromInt(j.height));
 
     var words: std.ArrayList(Word) = .empty;
     const lines = try getObject(result, slot.result_lines);
@@ -250,28 +285,94 @@ fn recognize(layer: *TextLayer, file: []const u8, cancel: *const std.atomic.Valu
         defer com.release(list);
         const n = try get(u32, list, slot.vector_size);
         var added = false;
-        for (0..n) |j| {
+        for (0..n) |wi| {
             var word_out: ?*anyopaque = null;
-            try ok(com.callAs(HRESULT, list, slot.vector_get_at, .{ @as(u32, @intCast(j)), &word_out }));
+            try ok(com.callAs(HRESULT, list, slot.vector_get_at, .{ @as(u32, @intCast(wi)), &word_out }));
             const word = word_out orelse continue;
             defer com.release(word);
             const r = try get(WinRect, word, slot.word_bounding_rect);
-            const h = try get(HSTRING, word, slot.word_text);
-            defer _ = a.WindowsDeleteString(h);
-            const t = try s.utf8(arena, h);
+            const hs = try get(HSTRING, word, slot.word_text);
+            defer _ = a.WindowsDeleteString(hs);
+            const t = try s.utf8(arena, hs);
             if (t.len == 0) continue;
-            var w = turned(.{ .text = t, .left = r.x, .top = r.y, .right = @as(f64, r.x) + r.width, .bottom = @as(f64, r.y) + r.height, .line = line_index }, angle, width, height);
-            w.left = std.math.clamp(w.left, 0, width);
-            w.right = std.math.clamp(w.right, 0, width);
-            w.top = std.math.clamp(w.top, 0, height);
-            w.bottom = std.math.clamp(w.bottom, 0, height);
-            if (w.right <= w.left or w.bottom <= w.top) continue;
-            try words.append(arena, w);
+            var x = turned(.{ .text = t, .left = r.x, .top = r.y, .right = @as(f64, r.x) + r.width, .bottom = @as(f64, r.y) + r.height, .line = line_index }, angle, width, height);
+            x.left = std.math.clamp(x.left, 0, width) / kx;
+            x.right = std.math.clamp(x.right, 0, width) / kx;
+            x.top = std.math.clamp(x.top, 0, height) / ky;
+            x.bottom = std.math.clamp(x.bottom, 0, height) / ky;
+            if (x.right <= x.left or x.bottom <= x.top) continue;
+            try words.append(arena, x);
             added = true;
         }
         if (added) line_index += 1;
     }
     layer.words = words.items;
+}
+
+/// How much to enlarge a capture before reading it: text a few times its
+/// size reads much better (accents above all), up to the engine's largest
+/// side and a size that reads in a moment.
+pub fn enlargement(width: u32, height: u32, limit: u32) f64 {
+    const side: f64 = @floatFromInt(@max(width, height));
+    const pixels = @as(f64, @floatFromInt(width)) * @as(f64, @floatFromInt(height));
+    const k = @min(3, @as(f64, @floatFromInt(limit)) / side, @sqrt(max_pixels / pixels));
+    return if (k < 1.25) 1 else k;
+}
+
+/// The most pixels a capture is enlarged to.
+const max_pixels = 12_000_000;
+
+/// The engine for `tag`, or for the user's languages when there is none
+/// (or no tag).
+fn engineFor(s: Strings, engines: Object, tag: ?[]const u8) Error!?Object {
+    if (tag) |t| if (t.len > 0) {
+        if (languageObject(s, t)) |language| {
+            defer com.release(language);
+            var engine: ?*anyopaque = null;
+            if (com.callAs(HRESULT, engines, slot.try_create_from_language, .{ language, &engine }) >= 0) if (engine) |e| return e;
+        } else |_| {}
+    };
+    return get(?Object, engines, slot.try_create_from_user_profile_languages);
+}
+
+fn languageObject(s: Strings, tag: []const u8) !Object {
+    var buf: [64]u16 = undefined;
+    const n = std.unicode.utf8ToUtf16Le(&buf, tag) catch return error.TextDetectionFailed;
+    const factory = try s.factory("Windows.Globalization.Language", &IID_ILanguageFactory);
+    defer com.release(factory);
+    var h: HSTRING = null;
+    try ok(s.a.WindowsCreateString(&buf, @intCast(n), &h));
+    defer _ = s.a.WindowsDeleteString(h);
+    var out: ?*anyopaque = null;
+    try ok(com.callAs(HRESULT, factory, slot.create_language, .{ h, &out }));
+    return out orelse error.TextDetectionFailed;
+}
+
+/// A language's tag, and its name in itself ("Tiếng Việt").
+fn describe(s: Strings, arena: std.mem.Allocator, language: Object) Error!text_layer.Language {
+    const tag = try get(HSTRING, language, slot.language_tag);
+    defer _ = s.a.WindowsDeleteString(tag);
+    const name = get(HSTRING, language, slot.language_native_name) catch null;
+    defer _ = s.a.WindowsDeleteString(name);
+    const t = try s.utf8(arena, tag);
+    const n = try s.utf8(arena, name);
+    return .{ .tag = t, .name = if (n.len > 0) n else t };
+}
+
+/// The languages Windows can read here (`AvailableRecognizerLanguages`).
+fn available(s: Strings, arena: std.mem.Allocator, engines: Object) Error![]const text_layer.Language {
+    const view = (get(?Object, engines, slot.available_recognizer_languages) catch return &.{}) orelse return &.{};
+    defer com.release(view);
+    const n = try get(u32, view, slot.vector_size);
+    var out: std.ArrayList(text_layer.Language) = .empty;
+    for (0..n) |i| {
+        var item: ?*anyopaque = null;
+        try ok(com.callAs(HRESULT, view, slot.vector_get_at, .{ @as(u32, @intCast(i)), &item }));
+        const language = item orelse continue;
+        defer com.release(language);
+        try out.append(arena, try describe(s, arena, language));
+    }
+    return out.items;
 }
 
 fn bmpSize(file: []const u8) struct { f64, f64 } {
@@ -311,28 +412,36 @@ pub const max_side = 10000;
 /// A detection under way on its thread. The main thread polls `done`,
 /// then takes the words with `take`.
 pub const Job = struct {
-    file: []u8,
+    /// A copy of the capture's, and the language asked for.
+    pixels: []u8,
+    width: u32,
+    height: u32,
+    language: ?[]u8,
     thread: std.Thread,
     done: std.atomic.Value(bool) = .init(false),
     cancel: std.atomic.Value(bool) = .init(false),
     layer: TextLayer,
     err: ?Error = null,
 
-    /// Starts on a copy of `bgra`. `gpa` must be the main thread's: the
-    /// thread allocates from pages of its own.
-    pub fn start(gpa: std.mem.Allocator, width: u32, height: u32, bgra: []const u8) !*Job {
+    /// Starts on a copy of `bgra`, in `language` (a tag) or else the
+    /// user's. `gpa` must be the main thread's: the thread allocates from
+    /// pages of its own.
+    pub fn start(gpa: std.mem.Allocator, width: u32, height: u32, bgra: []const u8, language: ?[]const u8) !*Job {
         if (width > max_side or height > max_side) return error.ImageTooLargeForText;
+        const pa = std.heap.page_allocator;
         const j = try gpa.create(Job);
         errdefer gpa.destroy(j);
-        const file = try bmp(std.heap.page_allocator, width, height, bgra);
-        errdefer std.heap.page_allocator.free(file);
-        j.* = .{ .file = file, .thread = undefined, .layer = .{ .arena = .init(std.heap.page_allocator) } };
+        const pixels = try pa.dupe(u8, bgra);
+        errdefer pa.free(pixels);
+        const tag = if (language) |l| try pa.dupe(u8, l) else null;
+        errdefer if (tag) |t| pa.free(t);
+        j.* = .{ .pixels = pixels, .width = width, .height = height, .language = tag, .thread = undefined, .layer = .{ .arena = .init(pa) } };
         j.thread = try std.Thread.spawn(.{}, run, .{j});
         return j;
     }
 
     fn run(j: *Job) void {
-        recognize(&j.layer, j.file, &j.cancel) catch |err| {
+        recognize(j) catch |err| {
             j.err = err;
         };
         j.done.store(true, .release);
@@ -347,7 +456,9 @@ pub const Job = struct {
         j.thread.join();
         const err = j.err;
         const layer = j.layer;
-        std.heap.page_allocator.free(j.file);
+        const pa = std.heap.page_allocator;
+        pa.free(j.pixels);
+        if (j.language) |t| pa.free(t);
         gpa.destroy(j);
         if (err) |e| {
             var l = layer;
@@ -378,6 +489,18 @@ test "a capture becomes a top-down 32-bit BMP" {
     try testing.expectEqual(@as(f64, 2), w);
     try testing.expectEqual(@as(f64, 1), h);
     try testing.expectEqualSlices(u8, &px, file[54..]);
+}
+
+test "a capture is enlarged before it is read, within the engine's limits" {
+    try testing.expectEqual(@as(f64, 3), enlargement(800, 600, 10000));
+    // 1920 × 1080: as much as 12 megapixels allow; 4K is left as it is.
+    const k = enlargement(1920, 1080, 10000);
+    try testing.expectApproxEqAbs(@sqrt(12_000_000.0 / (1920.0 * 1080.0)), k, 1e-9);
+    try testing.expect(k > 2.4 and k < 2.45);
+    try testing.expectEqual(@as(f64, 1), enlargement(3840, 2160, 10000));
+    // The engine's side; too little to be worth it.
+    try testing.expectApproxEqAbs(@as(f64, 10000.0 / 4000.0), enlargement(4000, 300, 10000), 1e-9);
+    try testing.expectEqual(@as(f64, 1), enlargement(9000, 1000, 10000));
 }
 
 test "a word measured level turns back onto the capture" {
